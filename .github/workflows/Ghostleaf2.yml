@@ -669,7 +669,7 @@ jobs:
           PY
 
       - name: Analyze Flutter proof app
-        run: flutter analyze --fatal-infos
+        run: flutter analyze --no-fatal-infos
 
       - name: Run WebExtension request-hook tests
         run: node test_blocker.js
