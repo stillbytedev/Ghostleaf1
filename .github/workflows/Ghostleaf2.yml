@@ -1,0 +1,699 @@
+name: GhostLeaf GeckoView Proof Build
+
+# Stage 1 only: isolated GeckoView + Flutter PlatformView proof.
+# Install alongside the existing GhostLeaf app; this workflow never replaces the production build.
+# Trigger manually from Actions -> GhostLeaf GeckoView Proof Build -> Run workflow.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  FLUTTER_VERSION: '3.50.1'
+  GECKOVIEW_VERSION: '161.0.20261130185826'
+
+jobs:
+  geckoview-proof:
+    name: Build isolated GeckoView proof APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '${{ env.FLUTTER_VERSION }}'
+          channel: stable
+          cache: true
+
+      - name: Generate isolated Flutter Android project
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          (cd "$tmp" && flutter create --org com.ghostleaf --project-name ghostleaf_gecko_proof --platforms=android --no-pub ghostleaf_gecko_proof)
+          rm -rf android
+          cp -R "$tmp/ghostleaf_gecko_proof/android" android
+          rm -rf android/app/src/main/kotlin
+          mkdir -p android/app/src/main/kotlin/com/ghostleaf/geckoviewproof
+          mkdir -p android/app/src/main/assets/web_extensions/ghostleaf-shields
+          mkdir -p android/app/src/androidTest/kotlin/com/ghostleaf/geckoviewproof
+
+      - name: Configure stable GeckoView dependency
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          root = Path('android/build.gradle.kts')
+          if not root.exists():
+              raise SystemExit('Missing generated android/build.gradle.kts')
+          root_text = root.read_text(encoding='utf-8')
+          repo = 'maven { url = uri("https://maven.mozilla.org/maven2/") }'
+          if 'maven.mozilla.org/maven2' not in root_text:
+              if 'mavenCentral()' in root_text:
+                  root_text = root_text.replace('mavenCentral()', 'mavenCentral()\n        ' + repo, 1)
+              else:
+                  root_text += '\nallprojects { repositories { ' + repo + ' } }\n'
+          root.write_text(root_text, encoding='utf-8')
+
+          app = Path('android/app/build.gradle.kts')
+          if not app.exists():
+              raise SystemExit('Missing generated android/app/build.gradle.kts')
+          text = app.read_text(encoding='utf-8')
+          text, count = re.subn(r'compileSdk\s*=\s*(?:flutter\.compileSdkVersion|\d+)', 'compileSdk = 37', text, count=1)
+          if count != 1:
+              raise SystemExit('Could not set compileSdk to Android 37')
+          text, count = re.subn(r'minSdk\s*=\s*(?:flutter\.minSdkVersion|\d+)', 'minSdk = 26', text, count=1)
+          if count != 1:
+              raise SystemExit('Could not set minSdk to GeckoView minimum API 26')
+          text, count = re.subn(r'applicationId\s*=\s*"[^"]+"', 'applicationId = "com.ghostleaf.geckoviewproof"', text, count=1)
+          if count != 1:
+              raise SystemExit('Could not set isolated proof applicationId')
+          text, count = re.subn(r'namespace\s*=\s*"[^"]+"', 'namespace = "com.ghostleaf.geckoviewproof"', text, count=1)
+          if count != 1:
+              raise SystemExit('Could not set isolated proof namespace')
+          if 'compileOptions {' in text:
+              text, count = re.subn(
+                  r'compileOptions\s*\{[^}]*\}',
+                  'compileOptions {\n        sourceCompatibility = JavaVersion.VERSION_17\n        targetCompatibility = JavaVersion.VERSION_17\n    }',
+                  text, count=1, flags=re.S,
+              )
+              if count != 1:
+                  raise SystemExit('Could not configure Java 17 compile options')
+          else:
+              text = text.replace('android {', 'android {\n    compileOptions {\n        sourceCompatibility = JavaVersion.VERSION_17\n        targetCompatibility = JavaVersion.VERSION_17\n    }', 1)
+          if 'dependencies {' in text:
+              if 'org.mozilla.geckoview:geckoview:' not in text:
+                  text = text.replace(
+                      'dependencies {',
+                      'dependencies {\n    implementation("org.mozilla.geckoview:geckoview:${{ env.GECKOVIEW_VERSION }}")',
+                      1,
+                  )
+          else:
+              text += '\ndependencies { implementation("org.mozilla.geckoview:geckoview:${{ env.GECKOVIEW_VERSION }}") }\n'
+          app.write_text(text, encoding='utf-8')
+          print('Configured Mozilla Maven, Java 17 and stable GeckoView dependency.')
+          PY
+
+      - name: Write proof app manifest and Flutter interface
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > android/app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <application
+                  android:label="GhostLeaf GeckoView Proof"
+                  android:name="${applicationName}"
+                  android:icon="@mipmap/ic_launcher"
+                  android:allowBackup="false"
+                  android:usesCleartextTraffic="false">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTop"
+                      android:theme="@style/LaunchTheme"
+                      android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
+                      android:hardwareAccelerated="true"
+                      android:windowSoftInputMode="adjustResize">
+                      <meta-data android:name="io.flutter.embedding.android.NormalTheme" android:resource="@style/NormalTheme" />
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <meta-data android:name="flutterEmbedding" android:value="2" />
+              </application>
+          </manifest>
+          EOF
+
+          cat > pubspec.yaml <<'EOF'
+          name: ghostleaf_gecko_proof
+          description: Isolated GhostLeaf GeckoView migration proof build.
+          publish_to: none
+          version: 0.1.0+1
+          environment:
+            sdk: '>=3.4.0 <4.0.0'
+          dependencies:
+            flutter:
+              sdk: flutter
+          dev_dependencies:
+            flutter_test:
+              sdk: flutter
+            flutter_lints: ^4.0.0
+          flutter:
+            uses-material-design: true
+          EOF
+
+          cat > analysis_options.yaml <<'EOF'
+          include: package:flutter_lints/flutter.yaml
+          EOF
+
+          mkdir -p lib
+          cat > lib/main.dart <<'EOF'
+          import 'dart:async';
+          import 'package:flutter/material.dart';
+          import 'package:flutter/services.dart';
+
+          void main() {
+            WidgetsFlutterBinding.ensureInitialized();
+            runApp(const GhostLeafProofApp());
+          }
+
+          class GhostLeafProofApp extends StatelessWidget {
+            const GhostLeafProofApp({super.key});
+
+            @override
+            Widget build(BuildContext context) {
+              return MaterialApp(
+                title: 'GhostLeaf GeckoView Proof',
+                debugShowCheckedModeBanner: false,
+                theme: ThemeData.dark().copyWith(
+                  scaffoldBackgroundColor: const Color(0xFF0B0F17),
+                  colorScheme: const ColorScheme.dark(primary: Color(0xFF10B981)),
+                ),
+                home: const ProofBrowserScreen(),
+              );
+            }
+          }
+
+          class ProofBrowserScreen extends StatefulWidget {
+            const ProofBrowserScreen({super.key});
+
+            @override
+            State<ProofBrowserScreen> createState() => _ProofBrowserScreenState();
+          }
+
+          class _ProofBrowserScreenState extends State<ProofBrowserScreen> {
+            final TextEditingController _address = TextEditingController(text: 'https://example.com');
+            MethodChannel? _browser;
+            StreamSubscription<dynamic>? _events;
+            String _status = 'Starting GeckoView…';
+            String _title = 'GhostLeaf GeckoView Proof';
+            String _url = 'https://example.com';
+            int _progress = 0;
+            int _blocked = 0;
+
+            @override
+            void dispose() {
+              _events?.cancel();
+              _address.dispose();
+              super.dispose();
+            }
+
+            void _onPlatformViewCreated(int id) {
+              _browser = MethodChannel('ghostleaf/gecko/$id');
+              _events = EventChannel('ghostleaf/gecko/events/$id')
+                  .receiveBroadcastStream()
+                  .listen(_onEvent, onError: (Object error) {
+                if (mounted) setState(() => _status = 'Engine event error: $error');
+              });
+            }
+
+            void _onEvent(dynamic raw) {
+              if (raw is! Map || !mounted) return;
+              final event = Map<Object?, Object?>.from(raw);
+              setState(() {
+                switch (event['type']) {
+                  case 'status':
+                    _status = '${event['message'] ?? 'GeckoView status'}';
+                    break;
+                  case 'title':
+                    _title = '${event['title'] ?? 'Untitled'}';
+                    break;
+                  case 'url':
+                    _url = '${event['url'] ?? ''}';
+                    _address.text = _url;
+                    break;
+                  case 'progress':
+                    _progress = (event['progress'] as num?)?.toInt() ?? 0;
+                    break;
+                  case 'blocked':
+                    _blocked++;
+                    break;
+                  case 'error':
+                    _status = 'Engine error: ${event['message'] ?? 'unknown'}';
+                    break;
+                }
+              });
+            }
+
+            String _normalize(String value) {
+              final input = value.trim();
+              if (input.isEmpty) return 'https://example.com';
+              final candidate = input.contains('://') ? input : 'https://$input';
+              final uri = Uri.tryParse(candidate);
+              if (uri == null || !uri.hasAuthority || uri.host.isEmpty) {
+                throw const FormatException('Enter a valid website address');
+              }
+              if (uri.scheme != 'https' && uri.scheme != 'http') {
+                throw const FormatException('Only HTTP and HTTPS are supported in this proof');
+              }
+              return uri.toString();
+            }
+
+            Future<void> _load() async {
+              try {
+                final url = _normalize(_address.text);
+                await _browser?.invokeMethod<void>('load', {'url': url});
+              } on FormatException catch (error) {
+                setState(() => _status = error.message);
+              } on PlatformException catch (error) {
+                setState(() => _status = error.message ?? 'Navigation failed');
+              }
+            }
+
+            Future<void> _command(String name) async {
+              try {
+                await _browser?.invokeMethod<void>(name);
+              } on PlatformException catch (error) {
+                if (mounted) setState(() => _status = error.message ?? 'Browser command failed');
+              }
+            }
+
+            @override
+            Widget build(BuildContext context) {
+              return Scaffold(
+                appBar: AppBar(
+                  title: const Text('GhostLeaf GeckoView Proof'),
+                  backgroundColor: const Color(0xFF111827),
+                  actions: [
+                    IconButton(onPressed: () => _command('back'), icon: const Icon(Icons.arrow_back)),
+                    IconButton(onPressed: () => _command('forward'), icon: const Icon(Icons.arrow_forward)),
+                    IconButton(onPressed: () => _command('reload'), icon: const Icon(Icons.refresh)),
+                  ],
+                ),
+                body: Column(
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.all(10),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: TextField(
+                              controller: _address,
+                              keyboardType: TextInputType.url,
+                              textInputAction: TextInputAction.go,
+                              onSubmitted: (_) => _load(),
+                              decoration: const InputDecoration(
+                                hintText: 'Enter website address',
+                                filled: true,
+                                border: OutlineInputBorder(),
+                                isDense: true,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          IconButton.filled(onPressed: _load, icon: const Icon(Icons.arrow_forward)),
+                        ],
+                      ),
+                    ),
+                    LinearProgressIndicator(value: _progress == 0 || _progress >= 100 ? null : _progress / 100),
+                    Expanded(
+                      child: AndroidView(
+                        viewType: 'ghostleaf/gecko',
+                        creationParams: const {'initialUrl': 'https://example.com'},
+                        creationParamsCodec: const StandardMessageCodec(),
+                        onPlatformViewCreated: _onPlatformViewCreated,
+                      ),
+                    ),
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                      color: const Color(0xFF111827),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(_status, maxLines: 2, overflow: TextOverflow.ellipsis),
+                          const SizedBox(height: 3),
+                          Text('Page: $_title  •  GeckoView content-block events: $_blocked',
+                              maxLines: 1, overflow: TextOverflow.ellipsis,
+                              style: Theme.of(context).textTheme.bodySmall),
+                          Text(_url, maxLines: 1, overflow: TextOverflow.ellipsis,
+                              style: Theme.of(context).textTheme.bodySmall),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            }
+          }
+          EOF
+
+      - name: Bundle GeckoView smoke-test extension
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > android/app/src/main/assets/web_extensions/ghostleaf-shields/manifest.json <<'EOF'
+          {
+            "manifest_version": 2,
+            "name": "GhostLeaf Shields Proof",
+            "version": "0.1.0",
+            "description": "Stage-one GeckoView request interception smoke test; not the production filter engine.",
+            "browser_specific_settings": {
+              "gecko": {
+                "id": "ghostleaf-shields-proof@ghostleaf.local",
+                "strict_min_version": "128.0"
+              }
+            },
+            "permissions": ["webRequest", "webRequestBlocking", "<all_urls>"],
+            "background": { "scripts": ["blocker.js"] }
+          }
+          EOF
+
+          cat > android/app/src/main/assets/web_extensions/ghostleaf-shields/blocker.js <<'EOF'
+          (() => {
+            'use strict';
+            const blockedDomains = new Set([
+              'doubleclick.net',
+              'googlesyndication.com',
+              'googleadservices.com',
+              'adservice.google.com',
+              'ads.example.test'
+            ]);
+
+            function isBlockedHost(rawHost) {
+              const host = String(rawHost || '').toLowerCase().replace(/\.$/, '');
+              for (const domain of blockedDomains) {
+                if (host === domain || host.endsWith('.' + domain)) return true;
+              }
+              return false;
+            }
+
+            browser.webRequest.onBeforeRequest.addListener(
+              details => {
+                try {
+                  const host = new URL(details.url).hostname;
+                  return isBlockedHost(host) ? { cancel: true } : {};
+                } catch (_) {
+                  return {};
+                }
+              },
+              { urls: ['<all_urls>'] },
+              ['blocking']
+            );
+          })();
+          EOF
+
+          cat > test_blocker.js <<'EOF'
+          const assert = require('node:assert/strict');
+          const fs = require('node:fs');
+          const vm = require('node:vm');
+          let listener;
+          let registeredFilter;
+          let registeredExtraInfo;
+          const browser = { webRequest: { onBeforeRequest: { addListener(fn, filter, extraInfo) {
+            listener = fn; registeredFilter = filter; registeredExtraInfo = extraInfo;
+          } } } };
+          const source = fs.readFileSync('android/app/src/main/assets/web_extensions/ghostleaf-shields/blocker.js', 'utf8');
+          vm.runInNewContext(source, { browser, URL, Set, String });
+          assert.equal(typeof listener, 'function');
+          assert.deepEqual(Array.from(registeredFilter.urls), ['<all_urls>']);
+          assert.deepEqual(Array.from(registeredExtraInfo), ['blocking']);
+          assert.equal(listener({ url: 'https://doubleclick.net/ad.js' }).cancel, true);
+          assert.equal(listener({ url: 'https://sub.googlesyndication.com/serve.js' }).cancel, true);
+          assert.equal(listener({ url: 'https://ads.example.test/slot' }).cancel, true);
+          assert.equal(listener({ url: 'https://www.youtube.com/watch?v=test' }).cancel, undefined);
+          assert.equal(listener({ url: 'https://r1---sn.googlevideo.com/videoplayback' }).cancel, undefined);
+          assert.equal(listener({ url: 'https://example.com/' }).cancel, undefined);
+          console.log('GeckoView WebExtension request-hook smoke tests passed.');
+          EOF
+
+      - name: Write native GeckoView PlatformView
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > android/app/src/main/kotlin/com/ghostleaf/geckoviewproof/MainActivity.kt <<'EOF'
+          package com.ghostleaf.geckoviewproof
+
+          import io.flutter.embedding.android.FlutterActivity
+          import io.flutter.embedding.engine.FlutterEngine
+
+          class MainActivity : FlutterActivity() {
+              override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+                  super.configureFlutterEngine(flutterEngine)
+                  flutterEngine.platformViewsController.registry.registerViewFactory(
+                      "ghostleaf/gecko",
+                      GeckoViewFactory(flutterEngine.dartExecutor.binaryMessenger)
+                  )
+              }
+          }
+          EOF
+
+          cat > android/app/src/main/kotlin/com/ghostleaf/geckoviewproof/GeckoViewFactory.kt <<'EOF'
+          package com.ghostleaf.geckoviewproof
+
+          import android.content.Context
+          import io.flutter.plugin.common.BinaryMessenger
+          import io.flutter.plugin.common.StandardMessageCodec
+          import io.flutter.plugin.platform.PlatformView
+          import io.flutter.plugin.platform.PlatformViewFactory
+
+          class GeckoViewFactory(private val messenger: BinaryMessenger) :
+              PlatformViewFactory(StandardMessageCodec.INSTANCE) {
+              override fun create(context: Context, viewId: Int, args: Any?): PlatformView {
+                  @Suppress("UNCHECKED_CAST")
+                  val params = args as? Map<String, Any?> ?: emptyMap()
+                  return GeckoPlatformView(context, messenger, viewId, params)
+              }
+          }
+          EOF
+
+          cat > android/app/src/main/kotlin/com/ghostleaf/geckoviewproof/GeckoPlatformView.kt <<'EOF'
+          package com.ghostleaf.geckoviewproof
+
+          import android.content.Context
+          import android.util.Log
+          import android.view.View
+          import io.flutter.plugin.common.BinaryMessenger
+          import io.flutter.plugin.common.EventChannel
+          import io.flutter.plugin.common.MethodCall
+          import io.flutter.plugin.common.MethodChannel
+          import io.flutter.plugin.platform.PlatformView
+          import org.mozilla.geckoview.ContentBlocking
+          import org.mozilla.geckoview.GeckoRuntime
+          import org.mozilla.geckoview.GeckoRuntimeSettings
+          import org.mozilla.geckoview.GeckoSession
+          import org.mozilla.geckoview.GeckoSessionSettings
+          import org.mozilla.geckoview.GeckoView
+          import java.util.concurrent.atomic.AtomicBoolean
+
+          private object GhostLeafRuntime {
+              @Volatile private var instance: GeckoRuntime? = null
+
+              fun get(context: Context): GeckoRuntime {
+                  return instance ?: synchronized(this) {
+                      instance ?: run {
+                          val blocking = ContentBlocking.Settings.Builder()
+                              .antiTracking(ContentBlocking.AntiTracking.STRICT)
+                              .build()
+                          val settings = GeckoRuntimeSettings.Builder()
+                              .contentBlocking(blocking)
+                              .build()
+                          GeckoRuntime.create(context.applicationContext, settings).also { instance = it }
+                      }
+                  }
+              }
+          }
+
+          class GeckoPlatformView(
+              context: Context,
+              messenger: BinaryMessenger,
+              viewId: Int,
+              params: Map<String, Any?>
+          ) : PlatformView, MethodChannel.MethodCallHandler, EventChannel.StreamHandler {
+              private val disposed = AtomicBoolean(false)
+              private val view = GeckoView(context)
+              private val runtime = GhostLeafRuntime.get(context)
+              private val session = GeckoSession(
+                  GeckoSessionSettings.Builder().useTrackingProtection(true).build()
+              )
+              private val methods = MethodChannel(messenger, "ghostleaf/gecko/$viewId")
+              private val events = EventChannel(messenger, "ghostleaf/gecko/events/$viewId")
+              @Volatile private var sink: EventChannel.EventSink? = null
+              @Volatile private var blockerReady = false
+              @Volatile private var pendingUrl: String? = params["initialUrl"] as? String ?: "https://example.com"
+
+              init {
+                  session.open(runtime)
+                  view.setSession(session)
+                  methods.setMethodCallHandler(this)
+                  events.setStreamHandler(this)
+
+                  session.contentDelegate = object : GeckoSession.ContentDelegate {
+                      override fun onTitleChange(session: GeckoSession, title: String?) {
+                          emit(mapOf("type" to "title", "title" to (title ?: "Untitled")))
+                      }
+                  }
+                  session.progressDelegate = object : GeckoSession.ProgressDelegate {
+                      override fun onPageStart(session: GeckoSession, url: String) {
+                          emit(mapOf("type" to "url", "url" to url))
+                          emit(mapOf("type" to "progress", "progress" to 0))
+                      }
+                      override fun onPageStop(session: GeckoSession, success: Boolean) {
+                          emit(mapOf("type" to "progress", "progress" to 100))
+                      }
+                      override fun onProgressChange(session: GeckoSession, progress: Int) {
+                          emit(mapOf("type" to "progress", "progress" to progress))
+                      }
+                  }
+                  session.contentBlockingDelegate = object : ContentBlocking.Delegate {
+                      override fun onContentBlocked(session: GeckoSession, event: ContentBlocking.BlockEvent) {
+                          emit(mapOf("type" to "blocked"))
+                      }
+                  }
+
+                  runtime.webExtensionController.ensureBuiltIn(
+                      "resource://android/assets/web_extensions/ghostleaf-shields/",
+                      "ghostleaf-shields-proof@ghostleaf.local"
+                  ).accept(
+                      { extension ->
+                          if (extension == null) {
+                              emit(mapOf("type" to "error", "message" to "GeckoView returned no blocker extension"))
+                          } else {
+                              blockerReady = true
+                              emit(mapOf("type" to "status", "message" to "GeckoView ready; proof extension installed"))
+                              val first = pendingUrl
+                              pendingUrl = null
+                              if (first != null && !disposed.get()) session.loadUri(first)
+                          }
+                      },
+                      { error ->
+                          val reason = error?.message ?: "Extension installation failed"
+                          Log.e("GhostLeafProof", reason, error)
+                          emit(mapOf("type" to "error", "message" to reason))
+                      }
+                  )
+              }
+
+              private fun emit(value: Map<String, Any?>) {
+                  view.post { if (!disposed.get()) sink?.success(value) }
+              }
+
+              override fun getView(): View = view
+
+              override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
+                  if (disposed.get()) {
+                      result.error("DISPOSED", "Browser view has been disposed", null)
+                      return
+                  }
+                  when (call.method) {
+                      "load" -> {
+                          val url = call.argument<String>("url")
+                          if (url.isNullOrBlank()) {
+                              result.error("BAD_URL", "URL is empty", null)
+                          } else {
+                              if (blockerReady) session.loadUri(url) else pendingUrl = url
+                              result.success(null)
+                          }
+                      }
+                      "back" -> { session.goBack(); result.success(null) }
+                      "forward" -> { session.goForward(); result.success(null) }
+                      "reload" -> { session.reload(); result.success(null) }
+                      else -> result.notImplemented()
+                  }
+              }
+
+              override fun onListen(arguments: Any?, eventSink: EventChannel.EventSink?) {
+                  sink = eventSink
+                  emit(mapOf("type" to "status", "message" to if (blockerReady) "GeckoView ready; proof extension installed" else "Installing GeckoView proof extension…"))
+              }
+
+              override fun onCancel(arguments: Any?) { sink = null }
+
+              override fun dispose() {
+                  if (!disposed.compareAndSet(false, true)) return
+                  methods.setMethodCallHandler(null)
+                  events.setStreamHandler(null)
+                  sink = null
+                  view.releaseSession()
+                  session.close()
+              }
+          }
+          EOF
+
+      - name: Install Android SDK 37
+        shell: bash
+        run: |
+          set -euo pipefail
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-37" "platform-tools"
+
+      - name: Set up Node.js for blocker smoke tests
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Fetch Flutter dependencies
+        run: flutter pub get
+
+      - name: Audit proof project configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          import re
+          app = Path('android/app/build.gradle.kts').read_text(encoding='utf-8')
+          root = Path('android/build.gradle.kts').read_text(encoding='utf-8')
+          manifest = json.loads(Path('android/app/src/main/assets/web_extensions/ghostleaf-shields/manifest.json').read_text(encoding='utf-8'))
+          assert 'org.mozilla.geckoview:geckoview:161.0.20261130185826' in app, 'Stable GeckoView dependency missing'
+          assert 'maven.mozilla.org/maven2' in root, 'Mozilla Maven repository missing'
+          assert 'minSdk = 26' in app, 'GeckoView minimum Android API not set'
+          assert manifest['manifest_version'] == 2, 'Unexpected WebExtension manifest version'
+          assert {'webRequest', 'webRequestBlocking', '<all_urls>'}.issubset(set(manifest['permissions'])), 'Blocking permissions missing'
+          for source in list(Path('lib').rglob('*.dart')) + list(Path('android/app/src/main').rglob('*.kt')):
+              content = source.read_text(encoding='utf-8')
+              assert 'flutter_inappwebview' not in content, f'Legacy WebView reference in {source}'
+              assert 'android.webkit.WebView' not in content, f'Android WebView reference in {source}'
+          print('GeckoView proof configuration audit passed.')
+          PY
+
+      - name: Analyze Flutter proof app
+        run: flutter analyze --fatal-infos
+
+      - name: Run WebExtension request-hook tests
+        run: node test_blocker.js
+
+      - name: Compile Android Kotlin and resolve GeckoView AAR
+        shell: bash
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          cd android
+          ./gradlew --no-daemon --console=plain :app:compileDebugKotlin --stacktrace
+
+      - name: Build arm64 debug proof APK
+        shell: bash
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          flutter build apk --debug --target-platform android-arm64
+          ls -lh build/app/outputs/flutter-apk/app-debug.apk
+          sha256sum build/app/outputs/flutter-apk/app-debug.apk
+
+      - name: Upload isolated GeckoView proof APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: GhostLeaf-GeckoView-Proof-arm64-debug
+          path: build/app/outputs/flutter-apk/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
