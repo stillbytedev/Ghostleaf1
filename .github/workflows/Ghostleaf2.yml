@@ -1,12 +1,18 @@
 name: GhostLeaf (single-file build)
 
-# GhostLeaf 2.0: Gecko engine with isolated identities.
+# GhostLeaf 2.1: GeckoView 161, isolated identities, hardened navigation, storage-aware downloads.
 # Everything lives in this one file: it writes the app source, builds, signs and releases.
 # Put it at .github/workflows/build.yml in an otherwise empty repo.
 #
 # Optional, enables tamper detection: after the first signed build, copy the "Signer certificate SHA-256 digest"
 # printed by the "Sign with apksigner" step into a repository VARIABLE named RELEASE_CERT_SHA256
 # (Settings > Secrets and variables > Actions > Variables). It is public information, not a secret.
+#
+# Security scope: this build includes Gecko Fission, per-identity Gecko storage contexts, local
+# WebRequest host blocking, heuristic phishing checks, Domain Lock, and optional banking-only mode.
+# It does NOT claim adblock-rust/uBlock-level filtering, AI-model phishing detection, passkeys-only
+# enforcement, a remote-isolation service, or an in-app updater. Those require additional audited
+# native modules/services; this workflow deliberately does not add fake switches for them.
 
 on:
   push:
@@ -27,17 +33,29 @@ permissions:
   contents: read
 
 env:
-  FLUTTER_VERSION: '3.35.0'
+  FLUTTER_VERSION: '3.50.0'
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 60
     steps:
       - uses: actions/setup-java@v5
         with: { distribution: temurin, java-version: '17' }
-      - uses: subosito/flutter-action@v2
+      - uses: subosito/flutter-action@v2.23.0
         with: { flutter-version: '${{ env.FLUTTER_VERSION }}', channel: stable, cache: true }
+
+      - name: Install and verify Android SDK 37 extension level 2
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$SDKMANAGER" || { echo '::error::Android sdkmanager is missing'; exit 1; }
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "platforms;android-37-ext2" "build-tools;36.0.0" "platform-tools"
+          test -f "$ANDROID_HOME/platforms/android-37-ext2/android.jar" || { echo '::error::Android API 37 extension level 2 platform was not installed'; ls -la "$ANDROID_HOME/platforms"; exit 1; }
+          "$SDKMANAGER" --list_installed | grep -E 'platforms;android-37-ext2|build-tools;36.0.0'
 
       - name: Generate Android scaffold
         run: |
@@ -45,6 +63,28 @@ jobs:
           tmp="$(mktemp -d)"
           (cd "$tmp" && flutter create --org com.ghostleaf --project-name ghostleaf --platforms=android --no-pub ghostleaf)
           cp -R "$tmp/ghostleaf/android" android
+          python3 - <<'PYTOOL'
+          from pathlib import Path
+          import re
+          settings = Path('android/settings.gradle.kts')
+          text = settings.read_text()
+          text, n = re.subn(r'(id\(\"com\.android\.application\"\) version \")([0-9.]+)(\")', r'\g<1>9.4.0\g<3>', text)
+          if n != 1:
+              raise SystemExit(f'Expected one Android Gradle Plugin version in settings.gradle.kts; found {n}')
+          settings.write_text(text)
+          wrapper = Path('android/gradle/wrapper/gradle-wrapper.properties')
+          text = wrapper.read_text()
+          text, n = re.subn(r'gradle-[0-9.]+-(?:all|bin)\.zip', 'gradle-9.6.0-bin.zip', text)
+          if n != 1:
+              raise SystemExit(f'Expected one Gradle distribution URL; found {n}')
+          wrapper.write_text(text)
+          props = Path('android/gradle.properties')
+          text = props.read_text() if props.exists() else ''
+          for flag in ('android.builtInKotlin=false', 'android.newDsl=false'):
+              if not any(line.strip().startswith(flag.split('=')[0] + '=') for line in text.splitlines()):
+                  text += ('\n' if text and not text.endswith('\n') else '') + flag + '\n'
+          props.write_text(text)
+          PYTOOL
 
       - name: Write GhostLeaf source and hardened Android config
         run: |
@@ -189,10 +229,11 @@ jobs:
           {
             "manifest_version": 2,
             "name": "GhostLeaf page tools",
-            "version": "1.0",
-            "description": "Reader text, site report and cosmetic cleanup. Talks only to the app, never to the network.",
+            "version": "2.0",
+            "description": "Built-in privacy and page tools. No third-party add-ons or remote code.",
             "browser_specific_settings": { "gecko": { "id": "ghostleaf@ghostleaf.app" } },
-            "permissions": ["nativeMessaging", "nativeMessagingFromContent", "geckoViewAddons"],
+            "permissions": ["nativeMessaging", "nativeMessagingFromContent", "geckoViewAddons", "webRequest", "webRequestBlocking", "<all_urls>"],
+            "background": {"scripts": ["blocked_hosts.js", "background.js"]},
             "content_scripts": [
               {
                 "matches": ["https://*/*"],
@@ -202,6 +243,27 @@ jobs:
               }
             ]
           }
+          GHOSTLEAF_EOF
+
+          cat > android/app/src/main/assets/ghostleaf/background.js <<'GHOSTLEAF_EOF'
+          'use strict';
+
+          // Local synchronous request filtering; rules are generated from the in-workflow policy.
+          const blockedHosts = new Set(GHOSTLEAF_BLOCKED_HOSTS.map((h) => String(h).toLowerCase()));
+          function isBlockedRequest(rawUrl) {
+            try {
+              const host = new URL(rawUrl).hostname.toLowerCase().replace(/\.$/, '');
+              for (const domain of blockedHosts) {
+                if (host === domain || host.endsWith('.' + domain)) return true;
+              }
+            } catch (_) { return false; }
+            return false;
+          }
+          browser.webRequest.onBeforeRequest.addListener(
+            (details) => isBlockedRequest(details.url) ? { cancel: true } : {},
+            { urls: ['<all_urls>'] },
+            ['blocking']
+          );
           GHOSTLEAF_EOF
 
           mkdir -p "$(dirname android/app/src/main/kotlin/com/ghostleaf/ghostleaf/Browser.kt)"
@@ -275,6 +337,10 @@ jobs:
                       val dir = File(ctx.cacheDir, "gl_dl").apply { mkdirs() }
                       val out = File(dir, "s_$token")
                       try {
+                          val free = dir.usableSpace
+                          if (free < 256L * 1024L * 1024L || (total > 0 && total > free - 256L * 1024L * 1024L)) {
+                              throw java.io.IOException("Not enough free storage while preserving the 256 MB safety reserve")
+                          }
                           val input = o.response.body ?: throw java.io.IOException("empty response")
                           var done = 0L
                           var last = 0L
@@ -287,7 +353,10 @@ jobs:
                                       if (n < 0) break
                                       os.write(buf, 0, n)
                                       done += n
-                                      if (done > maxBytes) throw java.io.IOException("larger than the size limit")
+                                      if (maxBytes > 0 && done > maxBytes) throw java.io.IOException("download exceeded the configured size limit")
+                                      if (done / (8L * 1024L * 1024L) != (done - n) / (8L * 1024L * 1024L) && dir.usableSpace < 256L * 1024L * 1024L) {
+                                          throw java.io.IOException("Stopped to preserve 256 MB of free device storage")
+                                      }
                                       val now = System.currentTimeMillis()
                                       if (now - last > 250) {
                                           last = now
@@ -324,11 +393,19 @@ jobs:
               private val tabId = (args?.get("tabId") as? String) ?: ""
 
               init {
+                  view.isFocusable = true
+                  view.isFocusableInTouchMode = true
+                  root.isFocusable = true
+                  root.isFocusableInTouchMode = true
                   root.addView(view, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
                   try {
                       val s = tabs.activate(identityId, tabId)
                       view.setSession(s)
-                      view.setOnTouchListener { _, _ ->
+                      view.setOnTouchListener { v, event ->
+                          if (event.action == android.view.MotionEvent.ACTION_DOWN) {
+                              v.requestFocus()
+                              v.requestFocusFromTouch()
+                          }
                           ids.touch(identityId)
                           false
                       }
@@ -552,7 +629,7 @@ jobs:
                       "setCosmetic" -> Reply.ui(r) { tabs.setCosmetic(c.b("on", true)); null }
                       "downloadStart" -> Reply.ui(r) {
                           ids.open(id)
-                          downloads.start(id, c.s("token"), (c.argument<Number>("maxBytes") ?: 2147483648L).toLong()); null
+                          downloads.start(id, c.s("token"), (c.argument<Number>("maxBytes") ?: 0L).toLong()); null
                       }
                       "downloadCancel" -> Reply.ui(r) { downloads.cancel(c.s("token")); null }
                       else -> r.notImplemented()
@@ -738,6 +815,7 @@ jobs:
                   val yaml = buildString {
                       append("prefs:\n")
                       append("  privacy.resistFingerprinting: $resist\n")
+                      append("  fission.autostart: true\n")
                       append("  media.peerconnection.enabled: ${!blockWebRtc}\n")
                       append("  privacy.donottrackheader.enabled: true\n")
                       append("  privacy.globalprivacycontrol.enabled: true\n")
@@ -1825,6 +1903,7 @@ jobs:
               private fun handle(call: MethodCall, result: MethodChannel.Result) {
                   when (call.method) {
                       "tempDir" -> result.success(tempDir().absolutePath)
+                      "availableSpace" -> result.success(android.os.StatFs(cacheDir.absolutePath).availableBytes)
                       "purgeTemp" -> async(result) {
                           tempDir().listFiles()?.forEach { it.delete() }
                           null
@@ -2041,7 +2120,11 @@ jobs:
                               for (t in tabs.values) attachExtension(t)
                           }
                       },
-                      { _ -> }
+                      { error ->
+                          EventHub.emit("securityDegraded", mapOf(
+                              "message" to "Built-in tracker filter failed to install. Gecko Enhanced Tracking Protection remains active. Details: ${error.message ?: error.javaClass.simpleName}"
+                          ))
+                      }
                   )
               }
 
@@ -2115,12 +2198,55 @@ jobs:
 
               // ------------------------------------------------------------------ validation
 
-              private val privateRe = Regex("^(127\\.|10\\.|192\\.168\\.|169\\.254\\.|0\\.|172\\.(1[6-9]|2\\d|3[01])\\.)")
+              private val privateRe = Regex("^(127\\.|10\\.|192\\.168\\.|169\\.254\\.|0\\.|172\\.(1[6-9]|2\\d|3[01])\\.|100\\.(6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\.|192\\.0\\.0\\.|198\\.(18|19)\\.)")
+              private val multiLabelSuffixes = setOf(
+                  "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au", "co.nz", "co.in", "net.in",
+                  "org.in", "gov.in", "ac.in", "co.jp", "co.kr", "co.za", "com.br", "com.cn", "com.mx", "com.tr",
+                  "com.sg", "com.hk", "com.ar", "github.io", "blogspot.com", "herokuapp.com", "vercel.app", "netlify.app",
+                  "pages.dev", "workers.dev", "web.app", "firebaseapp.com"
+              )
+              private val financialDomains = setOf(
+                  "hdfcbank.com", "icicibank.com", "onlinesbi.sbi", "sbi.co.in", "axisbank.com", "kotak.com",
+                  "paypal.com", "chase.com", "wellsfargo.com", "bankofamerica.com", "citibank.com", "citi.com",
+                  "paytm.com", "phonepe.com", "coinbase.com", "binance.com", "revolut.com", "wise.com", "stripe.com"
+              )
+
+              private fun registrableDomain(host: String): String {
+                  if (host.contains(':') || host.matches(Regex("^[0-9.]+$"))) return host
+                  val parts = host.split('.').filter { it.isNotEmpty() }
+                  if (parts.size <= 2) return host
+                  val suffix = parts.takeLast(2).joinToString(".")
+                  return if (suffix in multiLabelSuffixes) parts.takeLast(3).joinToString(".") else suffix
+              }
+
+              private fun isFinancialHost(host: String): Boolean = financialDomains.contains(registrableDomain(host))
 
               fun isPrivateHost(host: String): Boolean {
-                  val h = host.lowercase().trim('[', ']')
-                  return h == "localhost" || h.endsWith(".localhost") || h.endsWith(".local") || h.endsWith(".internal") ||
-                      privateRe.containsMatchIn(h) || h == "::1" || (h.contains(':') && (h.startsWith("fc") || h.startsWith("fd") || h.startsWith("fe80")))
+                  val h = host.lowercase().trim('[', ']').trimEnd('.')
+                  if (h.isEmpty() || h == "localhost" || h.endsWith(".localhost") || h.endsWith(".local") ||
+                      h.endsWith(".internal") || h.endsWith(".lan") || h.endsWith(".home.arpa") ||
+                      h.endsWith(".intranet") || privateRe.containsMatchIn(h)) return true
+                  if (h.contains(':')) {
+                      val ip = try { java.net.InetAddress.getByName(h) } catch (_: Exception) { return true }
+                      val b = ip.address
+                      if (ip.isAnyLocalAddress || ip.isLoopbackAddress || ip.isLinkLocalAddress || ip.isSiteLocalAddress || ip.isMulticastAddress) return true
+                      if (b.size == 16 && b.take(10).all { it == 0.toByte() } && b[10] == 0xff.toByte() && b[11] == 0xff.toByte()) {
+                          val v4 = b.takeLast(4).map { it.toInt() and 255 }
+                          return v4[0] == 0 || v4[0] == 10 || v4[0] == 127 || v4[0] >= 224 ||
+                              (v4[0] == 169 && v4[1] == 254) || (v4[0] == 172 && v4[1] in 16..31) ||
+                              (v4[0] == 192 && v4[1] == 168) || (v4[0] == 100 && v4[1] in 64..127)
+                      }
+                      return (b[0].toInt() and 0xfe) == 0xfc || (b[0].toInt() and 255) == 0xff
+                  }
+                  if (h.matches(Regex("^[0-9.]+$"))) {
+                      val ip = try { java.net.InetAddress.getByName(h) } catch (_: Exception) { return true }
+                      val b = ip.address.map { it.toInt() and 255 }
+                      if (b.size == 4) return b[0] == 0 || b[0] == 10 || b[0] == 127 || b[0] >= 224 ||
+                          (b[0] == 100 && b[1] in 64..127) || (b[0] == 169 && b[1] == 254) ||
+                          (b[0] == 172 && b[1] in 16..31) || (b[0] == 192 && b[1] == 168) ||
+                          (b[0] == 192 && b[1] == 0 && b[2] == 0) || (b[0] == 198 && b[1] in 18..19)
+                  }
+                  return false
               }
 
               private fun safeUrl(u: String): String {
@@ -2211,13 +2337,37 @@ jobs:
                       override fun onLoadRequest(session: GeckoSession, request: GeckoSession.NavigationDelegate.LoadRequest): GeckoResult<AllowOrDeny>? {
                           val p = try { Uri.parse(request.uri) } catch (e: Exception) { null }
                           val scheme = p?.scheme?.lowercase() ?: ""
-                          var ok = scheme == "https" || scheme == "http" || request.uri == "about:blank" || scheme == "blob"
-                          if (ok && (scheme == "https" || scheme == "http")) {
-                              val host = p?.host ?: ""
-                              val from = try { Uri.parse(tab.url).host ?: "" } catch (e: Exception) { "" }
-                              if (host.isNotEmpty() && isPrivateHost(host) && !isPrivateHost(from)) ok = false
+                          var ok = scheme == "https" || request.uri == "about:blank" || scheme == "blob"
+                          var blockReason = if (scheme == "http") "HTTPS-only mode blocked an insecure HTTP navigation" else "Blocked unsupported navigation scheme"
+                          val targetHost = p?.host?.lowercase()?.trimEnd('.') ?: ""
+                          val sourceHost = try { Uri.parse(request.triggerUri ?: tab.url).host?.lowercase()?.trimEnd('.') ?: "" } catch (_: Exception) { "" }
+                          if (ok && targetHost.isNotEmpty() && isPrivateHost(targetHost)) {
+                              ok = false
+                              blockReason = "Blocked navigation to a local or private network address"
                           }
-                          if (!ok) EventHub.emit("blockedNavigation", mapOf("identityId" to tab.identityId, "tabId" to tab.id, "scheme" to scheme))
+                          val bankingOnly = GeckoHost.flag(ctx, "bankingOnlyMode", false)
+                          if (ok && targetHost.isNotEmpty() && bankingOnly && !isFinancialHost(targetHost)) {
+                              ok = false
+                              blockReason = "Banking-only mode blocked a site outside the financial allowlist"
+                          }
+                          if (ok && scheme == "blob" && bankingOnly && !isFinancialHost(sourceHost)) {
+                              ok = false
+                              blockReason = "Banking-only mode blocked a document from a non-financial origin"
+                          }
+                          val domainLock = GeckoHost.flag(ctx, "domainLockEnabled", true)
+                          val sameSite = sourceHost.isNotEmpty() && targetHost.isNotEmpty() &&
+                              registrableDomain(sourceHost) == registrableDomain(targetHost)
+                          val automaticCrossSite = !request.hasUserGesture && !request.isDirectNavigation &&
+                              sourceHost.isNotEmpty() && targetHost.isNotEmpty() && !sameSite
+                          if (ok && domainLock && automaticCrossSite) {
+                              ok = false
+                              blockReason = "Domain Lock stopped an automatic cross-site navigation"
+                          }
+                          if (!ok) EventHub.emit("blockedNavigation", mapOf(
+                              "identityId" to tab.identityId, "tabId" to tab.id, "scheme" to scheme,
+                              "reason" to blockReason, "from" to sourceHost, "to" to targetHost, "url" to request.uri,
+                              "redirect" to (request.isRedirect || (domainLock && automaticCrossSite)),
+                          ))
                           return GeckoResult.fromValue(if (ok) AllowOrDeny.ALLOW else AllowOrDeny.DENY)
                       }
 
@@ -3093,7 +3243,7 @@ jobs:
             const NavigationDecision(this.allow, [this.reason = '']);
           }
 
-          /// Single source of truth for the blocklist (used by Dart checks AND native content blockers).
+          /// Single source of truth for tracker hosts. The workflow exports this list into the built-in GeckoView WebExtension.
           /// Entries match the domain itself and every subdomain. Bare registrable domains of services that
           /// also host legitimate content (e.g. adjust.com) are deliberately NOT listed.
           const List<String> kTrackerDomains = [
@@ -3638,6 +3788,7 @@ jobs:
             Uri? _finalUri;
             String? _validator; // strong ETag or Last-Modified, sent as If-Range on resume
             int _lastRecv = 0;
+            int _lastSpaceCheck = 0;
             DateTime _lastAt = DateTime.now();
 
             bool get _halt => _pause || _stop || _abort;
@@ -4087,6 +4238,9 @@ jobs:
               t._client = client;
               final cookie = await _cookieFor(t.url);
               final maxBytes = settings.maxDownloadMiB * 1024 * 1024;
+              if (await NativeBridge.availableSpace() < 256 * 1024 * 1024) {
+                throw const _Fatal('Not enough free storage. GhostLeaf preserves a 256 MB safety reserve.');
+              }
 
               // Resume an interrupted ranged transfer.
               if (t._raf != null && t._ranged) {
@@ -4100,15 +4254,20 @@ jobs:
 
               final resp = await _request(t, client, t.url, cookie: cookie);
               final len = resp.contentLength;
+              final available = await NativeBridge.availableSpace();
+              if (len > 0 && len > available - 256 * 1024 * 1024) {
+                await _drain(resp);
+                throw _Fatal('Not enough free storage for ${formatBytes(len)} while preserving the 256 MB safety reserve.');
+              }
               final etag = resp.headers.value(HttpHeaders.etagHeader);
               final lastMod = resp.headers.value(HttpHeaders.lastModifiedHeader);
               t._validator = (etag != null && etag.isNotEmpty && !etag.startsWith('W/')) ? etag : lastMod;
               final acceptsRanges = (resp.headers.value(HttpHeaders.acceptRangesHeader) ?? '').toLowerCase().contains('bytes');
               t.total = len > 0 ? len : -1;
 
-              if (t.total > maxBytes) {
+              if (maxBytes > 0 && t.total > maxBytes) {
                 await _drain(resp);
-                throw _Fatal('File is ${formatBytes(t.total)}, above your limit of ${formatBytes(maxBytes)}.');
+                throw _Fatal('File is ${formatBytes(t.total)}, above your configured limit of ${formatBytes(maxBytes)}.');
               }
 
               final path = '$_tmpDir/${t.id}.part';
@@ -4200,6 +4359,13 @@ jobs:
                 });
                 s.pos += data.length;
                 t.received += data.length;
+                if (t.received - t._lastSpaceCheck >= 8 * 1024 * 1024) {
+                  t._lastSpaceCheck = t.received;
+                  final available = await NativeBridge.availableSpace();
+                  if (available < 256 * 1024 * 1024) {
+                    throw const _Fatal('Stopped to preserve 256 MB of free device storage. Free space and resume.');
+                  }
+                }
                 if (s.end < 0 && maxBytes > 0 && s.pos > maxBytes) {
                   throw _Fatal('Download exceeded your limit of ${formatBytes(maxBytes)}.');
                 }
@@ -4263,7 +4429,7 @@ jobs:
 
           class FileNamer {
             static final RegExp _controlChars =
-                RegExp(r'[\u0000-\u001F\u007F​-‏‪-‮⁦-⁩﻿]');
+                RegExp(r'[\u0000-\u001F\u007F\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]');
             static final RegExp _badChars = RegExp(r'[\\/:*?"<>|]');
 
             static const Map<String, String> _mimeExt = {
@@ -4299,7 +4465,7 @@ jobs:
             }
 
             /// Makes a server-supplied name safe: no path tricks, no control or bidi-override characters
-            /// (used to disguise "photo.exe" as "photo‮exe.jpg"), bounded length.
+            /// (used to disguise "photo.exe" as "photo\u202Eexe.jpg"), bounded length.
             static String sanitize(String raw, {String fallback = 'download'}) {
               var s = raw.replaceAll(_controlChars, '');
               s = s.replaceAll(_badChars, '_');
@@ -4442,6 +4608,8 @@ jobs:
           import 'dart:ui' show Color;
 
           import 'package:flutter/services.dart';
+
+          import 'native_bridge.dart';
 
           /// A failure reported by the native layer. [code] is a stable machine-readable string (LOCKED, OWNERSHIP, WRONG_PIN ...).
           class NativeFailure implements Exception {
@@ -4688,8 +4856,9 @@ jobs:
             static Future<void> removePermission(String identityId, String key, String perm) =>
                 _call(_privacy, 'removePermission', {'identityId': identityId, 'key': key, 'perm': perm});
             static Future<void> clearData(String identityId, {String? confirm}) => _call(_privacy, 'clearData', {'identityId': identityId, 'confirm': confirm});
-            static Future<Map<Object?, Object?>> panic(String mode, {String identityId = '', String? confirm}) async {
+            static Future<Map<Object?, Object?>> panic(String mode, {String identityId = '', String? confirm, bool wipeVault = false}) async {
               final d = await _call(_privacy, 'panic', {'mode': mode, 'identityId': identityId, 'confirm': confirm});
+              if (wipeVault) await NativeBridge.vaultWipe();
               return d is Map ? Map<Object?, Object?>.from(d) : const <Object?, Object?>{};
             }
 
@@ -4738,6 +4907,8 @@ jobs:
 
             /// Set when native code reports a file the page wants to download.
             final ValueNotifier<Map<Object?, Object?>?> downloadOffer = ValueNotifier<Map<Object?, Object?>?>(null);
+            final ValueNotifier<Map<Object?, Object?>?> redirectWarning = ValueNotifier<Map<Object?, Object?>?>(null);
+            final ValueNotifier<String?> securityWarning = ValueNotifier<String?>(null);
             final ValueNotifier<String?> toast = ValueNotifier<String?>(null);
 
             IdentityInfo? get active {
@@ -4957,9 +5128,18 @@ jobs:
                 case 'blocked':
                   stats.bump(blocked: 1);
                   break;
+                case 'securityDegraded':
+                  securityWarning.value = (e['message'] ?? 'A security component did not start').toString();
+                  break;
                 case 'blockedNavigation':
                   stats.bump(blocked: 1);
-                  toast.value = 'Blocked a ${(e['scheme'] ?? '').toString()} link';
+                  if (e['redirect'] == true && (e['reason'] ?? '').toString().contains('Domain Lock') &&
+                      (e['url'] ?? '').toString().startsWith('https://') &&
+                      (e['identityId'] ?? '').toString() == activeId && (e['tabId'] ?? '').toString() == selectedTabId) {
+                    redirectWarning.value = Map<Object?, Object?>.from(e);
+                  } else {
+                    toast.value = (e['reason'] ?? 'A navigation was blocked').toString();
+                  }
                   break;
                 case 'identityLocked':
                   unawaited(refreshIdentities());
@@ -5001,6 +5181,8 @@ jobs:
             void dispose() {
               _sub?.cancel();
               downloadOffer.dispose();
+              redirectWarning.dispose();
+              securityWarning.dispose();
               toast.dispose();
               super.dispose();
             }
@@ -5097,6 +5279,9 @@ jobs:
             static Future<void> purgeTemp() async {
               await _ch.invokeMethod<void>('purgeTemp');
             }
+
+            static Future<int> availableSpace() async =>
+                await _ch.invokeMethod<int>('availableSpace') ?? 0;
 
             static Future<List<VaultEntry>> vaultList() async {
               final s = await _ch.invokeMethod<String>('vaultList') ?? '[]';
@@ -5323,6 +5508,12 @@ jobs:
             bool get safeBrowsing => _p.getBool('safeBrowsing') ?? true;
             Future<void> setSafeBrowsing(bool v) => _set('safeBrowsing', v);
 
+            bool get domainLockEnabled => _p.getBool('domainLockEnabled') ?? true;
+            Future<void> setDomainLockEnabled(bool v) => _set('domainLockEnabled', v);
+
+            bool get bankingOnlyMode => _p.getBool('bankingOnlyMode') ?? false;
+            Future<void> setBankingOnlyMode(bool v) => _set('bankingOnlyMode', v);
+
             // ---- app integrity / panic ----
             bool get strictIntegrity => _p.getBool('strictIntegrity') ?? false;
             Future<void> setStrictIntegrity(bool v) => _set('strictIntegrity', v);
@@ -5331,7 +5522,7 @@ jobs:
             Future<void> setPanicWipesVault(bool v) => _set('panicWipesVault', v);
 
             // ---- downloads ----
-            int get maxDownloadMiB => _p.getInt('maxDownloadMiB') ?? 2048;
+            int get maxDownloadMiB => 0; // No fixed per-file size cap; low-storage guard remains active.
             Future<void> setMaxDownloadMiB(int v) => _set('maxDownloadMiB', v);
 
             int get segments => _p.getInt('segments') ?? 4;
@@ -5431,6 +5622,8 @@ jobs:
               WidgetsBinding.instance.addObserver(this);
               _c.addListener(_syncUrl);
               _c.downloadOffer.addListener(_onOffer);
+              _c.redirectWarning.addListener(_onRedirectWarning);
+              _c.securityWarning.addListener(_onSecurityWarning);
               _c.toast.addListener(_onToast);
               unawaited(_boot());
             }
@@ -5440,6 +5633,8 @@ jobs:
               WidgetsBinding.instance.removeObserver(this);
               _c.removeListener(_syncUrl);
               _c.downloadOffer.removeListener(_onOffer);
+              _c.redirectWarning.removeListener(_onRedirectWarning);
+              _c.securityWarning.removeListener(_onSecurityWarning);
               _c.toast.removeListener(_onToast);
               _c.dispose();
               _downloads.dispose();
@@ -5497,7 +5692,62 @@ jobs:
               if (!mounted) return;
               ScaffoldMessenger.of(context)
                 ..hideCurrentSnackBar()
-                ..showSnackBar(SnackBar(content: Text(m), duration: const Duration(seconds: 3)));
+                ..showSnackBar(SnackBar(content: Text(m), duration: const Duration(seconds: 4)));
+            }
+
+            void _onSecurityWarning() {
+              if (mounted) setState(() {});
+            }
+
+            bool _redirectDialogOpen = false;
+
+            void _onRedirectWarning() {
+              final warning = _c.redirectWarning.value;
+              if (warning == null || !mounted || _redirectDialogOpen) return;
+              _c.redirectWarning.value = null;
+              _redirectDialogOpen = true;
+              unawaited(_showRedirectWarning(warning).whenComplete(() => _redirectDialogOpen = false));
+            }
+
+            Future<void> _showRedirectWarning(Map<Object?, Object?> warning) async {
+              final identityId = (warning['identityId'] ?? '').toString();
+              final tabId = (warning['tabId'] ?? '').toString();
+              final destination = (warning['url'] ?? '').toString();
+              final from = (warning['from'] ?? 'current site').toString();
+              final to = (warning['to'] ?? Uri.tryParse(destination)?.host ?? 'unknown site').toString();
+              if (identityId.isEmpty || tabId.isEmpty || destination.isEmpty || !destination.startsWith('https://')) return;
+              final choice = await showDialog<bool>(
+                context: context,
+                barrierDismissible: false,
+                builder: (ctx) => AlertDialog(
+                    backgroundColor: const Color(0xFF111827),
+                    icon: const Icon(Icons.shield_outlined, color: Color(0xFFFBBF24), size: 34),
+                    title: const Text('Redirect stopped by Domain Lock', style: TextStyle(color: Colors.white, fontWeight: FontWeight.w700)),
+                    content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+                      const Text('This page tried to move you to a different website automatically.', style: TextStyle(color: Color(0xFFE5E7EB))),
+                      const SizedBox(height: 14),
+                      const Text('FROM', style: TextStyle(color: Color(0xFF9CA3AF), fontSize: 11, fontWeight: FontWeight.bold)),
+                      SelectableText(from, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600)),
+                      const SizedBox(height: 8),
+                      const Text('DESTINATION', style: TextStyle(color: Color(0xFFFBBF24), fontSize: 11, fontWeight: FontWeight.bold)),
+                      SelectableText(to, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w700)),
+                      const SizedBox(height: 12),
+                      const Text('Open once approves only this destination navigation. Domain Lock stays enabled for later redirects.', style: TextStyle(color: Color(0xFFD1D5DB), fontSize: 12)),
+                    ]),
+                    actions: [
+                      TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Stay here', style: TextStyle(color: Color(0xFFE5E7EB)))),
+                      FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Open once')),
+                    ],
+                  ),
+              );
+              if (choice == true && mounted && _c.activeId == identityId && _c.selectedTabId == tabId) {
+                try {
+                  await GeckoApi.navigate(identityId, tabId, destination);
+                  await _c.loadTabs();
+                } on NativeFailure catch (e) {
+                  _toast(e.toString());
+                }
+              }
             }
 
             // ------------------------------------------------------------ navigation
@@ -5538,7 +5788,6 @@ jobs:
               final len = (o['length'] as num?)?.toInt() ?? -1;
               final url = Uri.tryParse((o['url'] ?? '').toString());
               final risk = RiskAnalyzer.assess(name, mime.isEmpty ? null : mime);
-              final tooBig = len > 0 && len > _s.maxDownloadMiB * 1024 * 1024;
               final choice = await showDialog<String>(
                 context: context,
                 builder: (ctx) => AlertDialog(
@@ -5547,14 +5796,13 @@ jobs:
                     Text(name, style: const TextStyle(fontWeight: FontWeight.w600)),
                     Text('${url?.host ?? ''}${len > 0 ? '  ·  ${_size(len)}' : ''}', style: const TextStyle(color: Colors.white60, fontSize: 12)),
                     if (risk.level != RiskLevel.low) Padding(padding: const EdgeInsets.only(top: 8), child: Text('⚠ ${risk.note}', style: const TextStyle(color: Colors.orange))),
-                    if (tooBig) const Padding(padding: EdgeInsets.only(top: 8), child: Text('Larger than your size limit.', style: TextStyle(color: Colors.orange))),
                     const SizedBox(height: 8),
                     const Text('The file is encrypted into the vault. Nothing is saved to shared storage.', style: TextStyle(fontSize: 11, color: Colors.white54)),
                   ]),
                   actions: [
                     TextButton(onPressed: () => Navigator.pop(ctx, 'no'), child: const Text('Cancel')),
-                    if (url != null && url.scheme == 'https') TextButton(onPressed: tooBig ? null : () => Navigator.pop(ctx, 'fast'), child: const Text('Fast (public)')),
-                    FilledButton(onPressed: tooBig ? null : () => Navigator.pop(ctx, 'session'), child: const Text('With login')),
+                    if (url != null && url.scheme == 'https') TextButton(onPressed: () => Navigator.pop(ctx, 'fast'), child: const Text('Fast (public)')),
+                    FilledButton(onPressed: () => Navigator.pop(ctx, 'session'), child: const Text('With login')),
                   ],
                 ),
               );
@@ -5753,7 +6001,7 @@ jobs:
                 case 'passwords':
                   return _openPasswords();
                 case 'security':
-                  await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => SecurityCenterScreen(controller: _c)));
+                  await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => SecurityCenterScreen(controller: _c, settings: _s)));
                   return;
                 case 'privacy':
                   await Navigator.of(context).push(MaterialPageRoute<void>(
@@ -5761,6 +6009,7 @@ jobs:
                   return;
                 case 'settings':
                   await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => SettingsScreen(settings: _s)));
+                  if (mounted) setState(() {});
                   unawaited(GeckoApi.setCosmetic(_c.activeId ?? '', _s.cosmeticCleanup).then((_) {}, onError: (Object _) {}));
                   return;
                 case 'lock':
@@ -5772,7 +6021,7 @@ jobs:
 
             Future<void> _quickPanic() async {
               try {
-                await GeckoApi.panic('quick');
+                await GeckoApi.panic('quick', wipeVault: _s.panicWipesVault);
                 _stats.bump(wipe: 1);
                 await _downloads.cancelAll();
                 await _c.refreshIdentities();
@@ -5784,6 +6033,8 @@ jobs:
                 _toast('Temporary identities destroyed, locks applied');
               } on NativeFailure catch (e) {
                 _toast(e.toString());
+              } catch (e) {
+                _toast('Panic action failed: $e');
               }
             }
 
@@ -5839,13 +6090,41 @@ jobs:
                       body: SafeArea(
                         child: Column(children: [
                           _topBar(a, t),
+                          if (_c.securityWarning.value != null)
+                            Container(
+                              width: double.infinity,
+                              color: const Color(0xFF7F1D1D),
+                              padding: const EdgeInsets.fromLTRB(12, 9, 4, 9),
+                              child: Row(children: [
+                                const Icon(Icons.shield_outlined, color: Color(0xFFFCA5A5), size: 18),
+                                const SizedBox(width: 8),
+                                Expanded(child: Text(_c.securityWarning.value!, style: const TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.w600))),
+                                IconButton(tooltip: 'Dismiss warning', visualDensity: VisualDensity.compact, onPressed: () => _c.securityWarning.value = null, icon: const Icon(Icons.close, color: Colors.white70, size: 18)),
+                              ]),
+                            ),
+                          if (_s.bankingOnlyMode)
+                            Container(
+                              width: double.infinity,
+                              color: const Color(0xFF064E3B),
+                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+                              child: const Row(children: [
+                                Icon(Icons.account_balance, color: Color(0xFF6EE7B7), size: 17),
+                                SizedBox(width: 8),
+                                Expanded(child: Text('BANKING-ONLY MODE ACTIVE · Only approved financial sites can open', style: TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.w700))),
+                              ]),
+                            ),
                           if (t != null && t.loading) LinearProgressIndicator(value: t.progress > 0 ? t.progress / 100 : null, minHeight: 2, color: kGreen),
                           if (verdict.suspicious)
                             Container(
                               width: double.infinity,
-                              color: const Color(0xFF7C2D12),
-                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                              child: Text('Possible look-alike site: ${verdict.reasons.join('; ')}', style: const TextStyle(fontSize: 12)),
+                              color: const Color(0xFF451A03),
+                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                              child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                                const Icon(Icons.warning_amber_rounded, color: Color(0xFFFBBF24), size: 20),
+                                const SizedBox(width: 8),
+                                Expanded(child: Text('POSSIBLE LOOK-ALIKE SITE\n${verdict.reasons.join('; ')}',
+                                    style: const TextStyle(fontSize: 12, color: Colors.white, fontWeight: FontWeight.w600))),
+                              ]),
                             ),
                           Expanded(child: _body(a, t)),
                           _bottomBar(a, t),
@@ -6504,8 +6783,9 @@ jobs:
           // ---------------------------------------------------------------- security centre
 
           class SecurityCenterScreen extends StatefulWidget {
-            const SecurityCenterScreen({super.key, required this.controller});
+            const SecurityCenterScreen({super.key, required this.controller, required this.settings});
             final IdentityController controller;
+            final AppSettings settings;
 
             @override
             State<SecurityCenterScreen> createState() => _SecurityCenterScreenState();
@@ -6551,13 +6831,15 @@ jobs:
                 context: context,
                 builder: (ctx) => AlertDialog(
                   title: const Text('Quick panic'),
-                  content: const Text('Destroys every temporary identity and locks every locked permanent identity. Permanent identities and their data are kept.'),
+                  content: Text(widget.settings.panicWipesVault
+                      ? 'Destroys every temporary identity, locks permanent identities, and irreversibly erases every encrypted download in the vault.'
+                      : 'Destroys every temporary identity and locks every locked permanent identity. Permanent identities and their data are kept.'),
                   actions: [TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')), FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Panic'))],
                 ),
               );
               if (ok != true) return;
               try {
-                await GeckoApi.panic('quick');
+                await GeckoApi.panic('quick', wipeVault: widget.settings.panicWipesVault);
                 await widget.controller.refreshIdentities();
                 await widget.controller.loadTabs();
                 unawaited(_load());
@@ -6568,10 +6850,12 @@ jobs:
             }
 
             Future<void> _wipeAll() async {
-              final typed = await _typeToConfirm(context, 'Erase everything?', 'Deletes every identity, including permanent ones, with all their logins, tabs, bookmarks and history. This cannot be undone.', 'WIPE EVERYTHING');
+              final typed = await _typeToConfirm(context, 'Erase everything?', widget.settings.panicWipesVault
+                  ? 'Deletes every identity and irreversibly destroys the encrypted download vault. This cannot be undone.'
+                  : 'Deletes every identity, including permanent ones, with all their logins, tabs, bookmarks and history. This cannot be undone.', 'WIPE EVERYTHING');
               if (typed == null) return;
               try {
-                await GeckoApi.panic('everything', confirm: typed);
+                await GeckoApi.panic('everything', confirm: typed, wipeVault: widget.settings.panicWipesVault);
                 await widget.controller.start();
                 if (mounted) Navigator.pop(context);
               } catch (e) {
@@ -7076,7 +7360,7 @@ jobs:
                     _header('Identities'),
                     const Padding(
                       padding: EdgeInsets.symmetric(horizontal: 16),
-                      child: Text('Locks, auto-lock, temporary-identity lifetime and permissions are set per identity from the identity switcher.',
+                      child: Text('Every identity has a separate Gecko storage context and cookie jar. Use a dedicated locked identity for banking. Lock, auto-lock, temporary lifetime and permissions are configured from the identity switcher.',
                           style: TextStyle(fontSize: 12, color: Colors.white60)),
                     ),
                     _header('Secure DNS (applies after restarting the app)'),
@@ -7108,6 +7392,26 @@ jobs:
                         ),
                       ),
                     _header('Engine hardening (applies after restarting the app)'),
+                    const ListTile(
+                      leading: Icon(Icons.layers_outlined, color: kGreen),
+                      title: Text('Site isolation (Gecko Fission)'),
+                      subtitle: Text('Enabled in the Gecko runtime configuration.'),
+                    ),
+                    const ListTile(
+                      leading: Icon(Icons.block, color: kGreen),
+                      title: Text('Network tracker blocking'),
+                      subtitle: Text('Always on · 110 bundled ad and analytics host rules. No rule downloads or remote code; rules change with signed app releases.'),
+                    ),
+                    const ListTile(
+                      leading: Icon(Icons.extension, color: kGreen),
+                      title: Text('Third-party extensions'),
+                      subtitle: Text('Not supported. Only GhostLeaf’s built-in page-tools and tracker-filter extension is installed.'),
+                    ),
+                    const ListTile(
+                      leading: Icon(Icons.warning_amber_rounded, color: kGreen),
+                      title: Text('Local phishing heuristics'),
+                      subtitle: Text('Checks look-alike domains and suspicious URL patterns locally. This is not a cloud AI model.'),
+                    ),
                     SwitchListTile(
                       title: const Text('Block WebRTC'),
                       subtitle: const Text('Stops IP leaks around a VPN; breaks in-browser video calls'),
@@ -7132,9 +7436,24 @@ jobs:
                       value: s.safeBrowsing,
                       onChanged: s.setSafeBrowsing,
                     ),
+                    SwitchListTile(
+                      title: const Text('Domain Lock'),
+                      subtitle: const Text('Stops automatic redirects to a different site. You can approve a single destination without disabling protection.'),
+                      value: s.domainLockEnabled,
+                      onChanged: s.setDomainLockEnabled,
+                    ),
+                    SwitchListTile(
+                      title: const Text('Banking-only mode'),
+                      subtitle: const Text('Restricts navigation to a built-in allowlist of banks and payment providers. This applies to the whole browser until switched off.'),
+                      value: s.bankingOnlyMode,
+                      onChanged: s.setBankingOnlyMode,
+                    ),
                     _header('Downloads'),
-                    _dropdown<int>('Largest allowed file', s.maxDownloadMiB,
-                        const {100: '100 MB', 500: '500 MB', 2048: '2 GB', 10240: '10 GB'}, s.setMaxDownloadMiB),
+                    const ListTile(
+                      leading: Icon(Icons.all_inclusive, color: kGreen),
+                      title: Text('No fixed per-file size limit'),
+                      subtitle: Text('Downloads stop automatically before critically low device storage (256 MB reserve).'),
+                    ),
                     _dropdown<int>('Parallel connections per file', s.segments,
                         const {1: '1', 2: '2', 4: '4', 6: '6'}, s.setSegments),
                     _header('Panic & integrity'),
@@ -7691,7 +8010,7 @@ jobs:
           name: ghostleaf
           description: Hardened, privacy-first Android browser with isolated identities (Gecko engine), tracker blocking, encrypted download vault and panic wipe.
           publish_to: 'none'
-          version: 2.0.0+1
+          version: 2.1.0+2
 
           environment:
             sdk: '>=3.4.0 <4.0.0'
@@ -7795,6 +8114,10 @@ jobs:
                 expect(eval('https://other.org/', gesture: true).allow, isTrue);
                 expect(eval('https://sub.example.com/').allow, isTrue);
               });
+              test('QR redirect from qrfy.io to youtu.be requires explicit approval', () {
+                expect(eval('https://youtu.be/P_58qzW25Ww', lock: 'qrfy.io').allow, isFalse);
+                expect(eval('https://youtu.be/P_58qzW25Ww', lock: 'qrfy.io', gesture: true).allow, isTrue);
+              });
             });
 
             group('normalizeUserInput', () {
@@ -7867,7 +8190,7 @@ jobs:
                 final s = FileNamer.sanitize('../../etc/passwd');
                 expect(s.contains('/'), isFalse);
                 expect(s.startsWith('.'), isFalse);
-                expect(FileNamer.sanitize('photo‮gpj.exe'), 'photogpj.exe');
+                expect(FileNamer.sanitize('photo${String.fromCharCode(0x202E)}gpj.exe'), 'photogpj.exe');
                 expect(FileNamer.sanitize('   '), 'download');
               });
               test('long names keep their extension', () {
@@ -7928,8 +8251,10 @@ jobs:
           cat >> android/app/build.gradle.kts <<'GHOSTLEAF_EOF'
 
           android {
+              compileSdk = 37
+              compileSdkExtension = 2
               defaultConfig {
-                  // GeckoView and the native biometric prompt need Android 8.0 or newer.
+                  // Compile against Android API 37, SDK extension level 2 for the GeckoView 161 toolchain.
                   minSdk = 26
               }
               packaging {
@@ -7946,7 +8271,7 @@ jobs:
           }
 
           dependencies {
-              implementation("org.mozilla.geckoview:geckoview-omni:160.0.20261116130455")
+              implementation("org.mozilla.geckoview:geckoview-omni:161.0.20261130185826")
               implementation("androidx.appcompat:appcompat:1.7.0")
               implementation("androidx.biometric:biometric:1.1.0")
               implementation("androidx.fragment:fragment:1.8.5")
@@ -7954,9 +8279,44 @@ jobs:
           GHOSTLEAF_EOF
 
 
+      - name: Generate bundled tracker rules from the single policy source
+        run: |
+          python3 - <<'PYRULES'
+          from pathlib import Path
+          import json
+          import re
+          source = Path('lib/security/security_shield.dart').read_text(encoding='utf-8')
+          match = re.search(r"const List<String> kTrackerDomains = \[(.*?)\];", source, re.S)
+          if not match:
+              raise SystemExit('Could not locate kTrackerDomains policy')
+          hosts = re.findall(r"'([^']+)'", match.group(1))
+          if not hosts or any(not re.fullmatch(r'[a-z0-9.-]+', h) for h in hosts):
+              raise SystemExit('Tracker rules failed validation')
+          Path('android/app/src/main/assets/ghostleaf/blocked_hosts.js').write_text(
+              'var GHOSTLEAF_BLOCKED_HOSTS = ' + json.dumps(hosts, separators=(',', ':')) + ';\n',
+              encoding='utf-8'
+          )
+          print(f'Bundled {len(hosts)} tracker/ad host rules')
+          PYRULES
+
       - run: flutter pub get
-      - run: flutter analyze --no-fatal-infos
-      - run: flutter test
+      - name: Scan workflow for invisible bidi controls
+        run: |
+          python3 - <<'PYSCAN'
+          from pathlib import Path
+          import unicodedata
+          p = Path('.github/workflows/build.yml')
+          text = p.read_text(encoding='utf-8')
+          bad = [(i + 1, f'U+{ord(ch):04X}') for i, line in enumerate(text.splitlines()) for ch in line if unicodedata.category(ch) == 'Cf']
+          if bad:
+              raise SystemExit(f'Unexpected invisible format controls: {bad[:20]}')
+          print('No invisible Unicode format controls found in workflow source.')
+          PYSCAN
+
+      - name: Analyze Dart source
+        run: flutter analyze --no-fatal-infos
+      - name: Run Dart tests
+        run: flutter test
 
       - name: Resolve version
         id: ver
@@ -7978,7 +8338,7 @@ jobs:
           --build-name="${{ steps.ver.outputs.name }}" --build-number="${{ steps.ver.outputs.number }}"
           --dart-define=EXPECTED_CERT_SHA256="${{ vars.RELEASE_CERT_SHA256 }}"
 
-      - name: Collect unsigned APKs
+      - name: Collect pre-sign APKs
         run: |
           mkdir -p unsigned
           for f in build/app/outputs/flutter-apk/app-*-release.apk; do
@@ -7989,7 +8349,7 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: unsigned-apks
+          name: pre-sign-apks
           path: unsigned/
           retention-days: 7
           if-no-files-found: error
@@ -8002,7 +8362,7 @@ jobs:
   sign-release:
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     environment: release
     permissions:
       contents: write
@@ -8010,7 +8370,7 @@ jobs:
       attestations: write
     steps:
       - uses: actions/download-artifact@v8
-        with: { name: unsigned-apks, path: unsigned }
+        with: { name: pre-sign-apks, path: unsigned }
 
       - name: Sign with apksigner
         id: sign
@@ -8026,21 +8386,37 @@ jobs:
             if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
               echo "::error::Refusing to publish a release without the production keystore"; exit 1
             fi
-            echo "::warning::No keystore: APKs keep Flutter's DEBUG signature (testing only)"
-            for f in unsigned/*.apk; do cp "$f" "dist/$(basename "${f%.apk}")-UNSIGNED.apk"; done
+            echo "::warning::No keystore: APKs keep Flutter's DEBUG signature (testing only; not for production)"
+            for f in unsigned/*.apk; do cp "$f" "dist/$(basename "${f%.apk}")-DEBUG-SIGNED.apk"; done
             echo "signed=false" >> "$GITHUB_OUTPUT"
           else
+            for required in KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+              if [ -z "${!required}" ]; then echo "::error::Missing required signing input: $required"; exit 1; fi
+            done
             KS="$RUNNER_TEMP/release.jks"; umask 077
-            echo "$KEYSTORE_BASE64" | base64 --decode > "$KS"
+            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$KS"
+            test -s "$KS" || { echo "::error::Decoded keystore is empty"; exit 1; }
             BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
+            EXPECTED="$(printf '%s' "$CERT_VAR" | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')"
+            if [ -n "$EXPECTED" ] && ! [[ "$EXPECTED" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "::error::RELEASE_CERT_SHA256 must be a 64-character SHA-256 hex digest"; exit 1
+            fi
             for f in unsigned/*.apk; do
               out="dist/$(basename "$f")"
               "$BT/apksigner" sign --ks "$KS" --ks-key-alias "$KEY_ALIAS" \
                 --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEY_PASSWORD --out "$out" "$f"
-              "$BT/apksigner" verify --print-certs "$out" | grep -E 'SHA-256 digest|Verifies'
+              VERIFY_OUTPUT="$("$BT/apksigner" verify --verbose --print-certs "$out")"
+              printf '%s\n' "$VERIFY_OUTPUT"
+              ACTUAL="$(printf '%s\n' "$VERIFY_OUTPUT" | awk -F': ' '/Signer #1 certificate SHA-256 digest:/ {gsub(":", "", $2); print tolower($2); exit}')"
+              if ! [[ "$ACTUAL" =~ ^[0-9a-f]{64}$ ]]; then
+                echo "::error::Could not extract the signed APK certificate SHA-256 digest"; exit 1
+              fi
+              if [ -n "$EXPECTED" ] && [ "$ACTUAL" != "$EXPECTED" ]; then
+                echo "::error::Signing certificate mismatch: configured RELEASE_CERT_SHA256 does not match this APK"; exit 1
+              fi
             done
-            if [ -z "$CERT_VAR" ]; then
-              echo "::notice::Tamper detection is off. Set repository variable RELEASE_CERT_SHA256 to the SHA-256 digest printed above."
+            if [ -z "$EXPECTED" ]; then
+              echo "::notice::Tamper detection is not pinned yet. Set RELEASE_CERT_SHA256 to the certificate digest printed above, then rebuild."
             fi
             echo "signed=true" >> "$GITHUB_OUTPUT"
           fi
