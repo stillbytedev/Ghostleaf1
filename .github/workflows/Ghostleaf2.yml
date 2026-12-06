@@ -5023,7 +5023,7 @@ jobs:
               t.received = 0;
             }
 
-            Future<void> _guard(Uri u) async {
+            Future<void> _guard(DownloadTask t, Uri u) async {
               final d = SecurityShield.evaluateNavigation(
                 targetUri: u,
                 lockedBaseDomain: null,
@@ -5073,7 +5073,7 @@ jobs:
             }) async {
               var uri = start;
               for (var hop = 0; hop < 6; hop++) {
-                await _guard(uri);
+                await _guard(t, uri);
                 final req = await c.getUrl(uri).timeout(const Duration(seconds: 30));
                 req.followRedirects = false;
                 req.headers.set(HttpHeaders.acceptHeader, '*/*');
@@ -5138,23 +5138,23 @@ jobs:
                 ..connectionTimeout = const Duration(seconds: 20)
                 ..idleTimeout = const Duration(seconds: 15)
                 ..maxConnectionsPerHost = 4
-                ..autoUncompress = false
-                // Do not inherit an ambient proxy: the destination IP must be the one validated by _guard.
-                ..findProxy = (_) => 'DIRECT'
-                ..connectionFactory = (Uri uri, String? proxyHost, int? proxyPort) {
-                  if (proxyHost != null || proxyPort != null) {
-                    throw const SocketException('Proxy connections are disabled for validated downloads.');
-                  }
-                  final host = uri.host.toLowerCase().replaceFirst(RegExp(r'\.$'), '');
-                  final candidates = t._validatedAddresses[host];
-                  final address = (candidates != null && candidates.isNotEmpty)
-                      ? candidates[t._addressCursor.update(host, (v) => v + 1, ifAbsent: () => 0) % candidates.length]
-                      : InternetAddress.tryParse(host);
-                  if (address == null || SecurityShield.isPrivateOrLocalHost(address.address)) {
-                    throw const SocketException('No validated public destination address is available.');
-                  }
-                  return Socket.startConnect(address, uri.port);
-                };
+                ..autoUncompress = false;
+              // Do not inherit an ambient proxy: the destination IP must be the one validated by _guard.
+              client.findProxy = (_) => 'DIRECT';
+              client.connectionFactory = (Uri uri, String? proxyHost, int? proxyPort) {
+                if (proxyHost != null || proxyPort != null) {
+                  throw const SocketException('Proxy connections are disabled for validated downloads.');
+                }
+                final host = uri.host.toLowerCase().replaceFirst(RegExp(r'\.$'), '');
+                final candidates = t._validatedAddresses[host];
+                final address = (candidates != null && candidates.isNotEmpty)
+                    ? candidates[t._addressCursor.update(host, (v) => v + 1, ifAbsent: () => 0) % candidates.length]
+                    : InternetAddress.tryParse(host);
+                if (address == null || SecurityShield.isPrivateOrLocalHost(address.address)) {
+                  throw const SocketException('No validated public destination address is available.');
+                }
+                return Socket.startConnect(address, uri.port);
+              };
               final ua = t.userAgent;
               if (ua != null && ua.isNotEmpty) client.userAgent = ua;
               t._client = client;
@@ -5364,7 +5364,7 @@ jobs:
 
           mkdir -p "$(dirname lib/services/download_utils.dart)"
           cat > lib/services/download_utils.dart <<'GHOSTLEAF_EOF'
-          /// Pure helpers for the download manager (no Flutter / plugin imports so they are unit-testable).
+          // Pure helpers for the download manager (no Flutter / plugin imports so they are unit-testable).
 
           class FileNamer {
             static final RegExp _controlChars =
@@ -5839,6 +5839,7 @@ jobs:
           import 'package:flutter/foundation.dart';
 
           import 'download_manager.dart';
+          import 'download_utils.dart';
           import 'gecko_api.dart';
           import 'settings_store.dart';
 
@@ -7563,7 +7564,8 @@ jobs:
           cat > lib/ui/identity_screens.dart <<'GHOSTLEAF_EOF'
           import 'dart:async';
 
-          import 'package:flutter/material.dart';
+          import 'package:material_ui/material_ui.dart';
+          import 'package:flutter/services.dart';
 
           import '../services/gecko_api.dart';
           import '../services/identity_controller.dart';
@@ -9439,7 +9441,7 @@ jobs:
           mkdir -p "$(dirname test/download_risk_test.dart)"
           cat > test/download_risk_test.dart <<'GHOSTLEAF_EOF'
           import 'package:flutter_test/flutter_test.dart';
-          import 'package:ghostleaf/services/download_manager.dart';
+          import 'package:ghostleaf/services/download_utils.dart';
 
           void main() {
             test('blocks executable extensions', () {
