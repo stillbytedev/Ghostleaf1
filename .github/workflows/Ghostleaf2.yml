@@ -1,7 +1,9 @@
 name: GhostLeaf (single-file build)
 
 # GhostLeaf 2.1: GeckoView 161, isolated identities, hardened navigation, storage-aware downloads.
-# Android 13 browser UI refresh: bottom smart-omnibox toolbar, site-controls sheet, tab-card grid, overflow grid, private identity shortcut.
+# Android 13 UI refresh: top omnibox, tab strip + Home/Bookmark/Search/Tabs/More bottom navigation,
+# tab long-press actions, explicit Exit, Back-to-home/exit behaviour, and configurable session restore.
+# Banking-only mode uses exact official domains linked by RBI's Bank Links directory (not broad wildcard domains).
 # Everything lives in this one file: it writes the app source and builds DEBUG-SIGNED test APKs.
 # Production signing and publishing are intentionally paused. Debug signing is temporary and not for production.
 # APKs from separate workflow runs will not be update-compatible because each runner has a different debug key.
@@ -809,7 +811,9 @@ jobs:
                           Io.run {
                               try {
                                   val i = ids.open(id)
-                                  val rows = if (!i.temporary && !tabs.isLoaded(id)) ids.db.loadTabs(i) else emptyList()
+                                  val restoreSession = app.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+                                      .getBoolean("flutter.restoreLastSession", false)
+                                  val rows = if (!i.temporary && !tabs.isLoaded(id) && restoreSession) ids.db.loadTabs(i) else emptyList()
                                   Io.ui {
                                       try {
                                           if (!i.temporary) tabs.loadRows(i, rows)
@@ -2839,7 +2843,7 @@ jobs:
               // Curated common public/private suffixes; this is not a complete Public Suffix List.
               private val multiLabelSuffixes = setOf(
                   "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au", "co.nz", "co.in", "net.in",
-                  "org.in", "gov.in", "ac.in", "co.jp", "co.kr", "co.za", "com.br", "com.cn", "com.mx", "com.tr",
+                  "org.in", "gov.in", "ac.in", "bank.in", "co.jp", "co.kr", "co.za", "com.br", "com.cn", "com.mx", "com.tr",
                   "com.sg", "com.hk", "com.ar", "github.io", "gitlab.io", "bitbucket.io", "blogspot.com", "wordpress.com",
                   "tumblr.com", "wixsite.com", "weebly.com", "myshopify.com", "shopify.com", "appspot.com", "herokuapp.com",
                   "vercel.app", "netlify.app", "pages.dev", "workers.dev", "web.app", "firebaseapp.com", "azurewebsites.net",
@@ -2847,10 +2851,17 @@ jobs:
                   "readthedocs.io", "surge.sh", "duckdns.org", "no-ip.org", "ddns.net", "dyndns.org", "s3.amazonaws.com",
                   "execute-api.amazonaws.com", "run.app", "cloudfunctions.net", "cloudapp.net", "blob.core.windows.net"
               )
+              // Official domains linked by RBI's Websites of Banks in India directory (RBI page updated Aug 10, 2026).
+              // This is an exact registrable-domain allowlist, not a wildcard for every *.bank.in host.
               private val financialDomains = setOf(
-                  "hdfcbank.com", "icicibank.com", "onlinesbi.sbi", "sbi.co.in", "axisbank.com", "kotak.com",
-                  "paypal.com", "chase.com", "wellsfargo.com", "bankofamerica.com", "citibank.com", "citi.com",
-                  "paytm.com", "phonepe.com", "coinbase.com", "binance.com", "revolut.com", "wise.com", "stripe.com"
+                  "axis.bank.in", "bandhan.bank.in", "csb.bank.in", "cityunionbank.bank.in", "dcb.bank.in", "dhan.bank.in", "federal.bank.in", "hdfc.bank.in", "icici.bank.in", "indusind.bank.in", "idfcfirst.bank.in", "jkb.bank.in", "karnatakabank.bank.in", "kvb.bank.in", "kotak.bank.in", "nainitalbank.bank.in", "rbl.bank.in", "southindianbank.bank.in", "tmb.bank.in", "yes.bank.in", "idbi.bank.in",
+                  "coastal.bank.in", "kbsbank.bank.in",
+                  "au.bank.in", "capital.bank.in", "equitas.bank.in", "esaf.bank.in", "suryoday.bank.in", "ujjivansfb.bank.in", "utkarsh.bank.in", "slice.bank.in", "jana.bank.in", "shivalik.bank.in", "unity.bank.in",
+                  "airtelpayments.bank.in", "ippbonline.bank.in", "fino.bank.in", "paytm.bank.in", "jiopayments.bank.in", "nsdlpayments.bank.in",
+                  "bankofbaroda.bank.in", "bankofindia.bank.in", "bankofmaharashtra.bank.in", "canarabank.bank.in", "centralbank.bank.in", "indianbank.bank.in", "iob.bank.in", "punjabandsind.bank.in", "pnb.bank.in", "sbi.bank.in", "uco.bank.in", "unionbankonline.bank.in",
+                  "apgb.bank.in", "agvb.bank.in", "aprb.bank.in", "bgb.bank.in", "cgb.bank.in", "ggb.bank.in", "shgb.bank.in", "hpgb.bank.in", "jrgbank.bank.in", "jkgrameen.bank.in", "karnatakagb.bank.in", "kgb.bank.in", "mahagramin.bank.in", "mpgb.bank.in", "manipurrural.bank.in", "meghalayaruralbank.bank.in", "mrb.bank.in", "nrb.bank.in", "odishabank.bank.in", "pgb.bank.in", "pygb.bank.in", "rgb.bank.in", "tngb.bank.in", "tgb.bank.in", "tripuragramin.bank.in", "upgb.bank.in", "ukgb.bank.in", "wbgb.bank.in",
+                  "abbl.com", "americanexpress.com", "anz.com", "barclays.bank.in", "bofa-india.com", "bbkindia.bank.in", "boc.lk", "bankofchina.com", "scotiabank.com", "bnpparibas.bank.in", "citigroup.com", "rabobank.com", "ca-cib.com", "ctbcbank.bank.in", "dbs.bank.in", "deutsche.bank.in", "dohabank.co.in", "emiratesnbd.bank.in", "bankfab.com", "firstrand.co.in", "hsbc.bank.in", "icbcindia.com", "globalibk.com", "jpmorgan.com", "vtb.bank.in", "1qbank.com", "kbstar.bank.in", "mashreq.bank.in", "mizuhogroup.com", "mufg.jp", "nonghyup.bank.in", "natwestmarkets.bank.in", "maybank.co.in", "qnb.bank.in", "sberbank.co.in", "sbm.bank.in", "shinhanglobal.com", "societegenerale.asia", "sonalibank.in", "sc.bank.in", "smbc.co.jp", "uob.bank.in", "wooribank.com",
+                  "rbi.org.in", "nabard.org", "eximbankindia.in", "nhb.org.in", "sidbi.in"
               )
 
               private fun registrableDomain(host: String): String {
@@ -4066,7 +4077,7 @@ jobs:
             // Registrable-domain suffixes with more than one label (compact stand-in for the Public Suffix List).
             // Curated common public/private suffixes; this is not a complete Public Suffix List.
             static const Set<String> _multiLabelSuffixes = {
-              'co.uk', 'org.uk', 'ac.uk', 'gov.uk', 'com.au', 'net.au', 'org.au', 'co.nz', 'co.in', 'net.in',
+              'co.uk', 'org.uk', 'ac.uk', 'gov.uk', 'com.au', 'net.au', 'org.au', 'co.nz', 'co.in', 'net.in', 'bank.in',
               'org.in', 'gov.in', 'ac.in', 'co.jp', 'co.kr', 'co.za', 'com.br', 'com.cn', 'com.mx', 'com.tr',
               'com.sg', 'com.hk', 'com.ar', 'github.io', 'gitlab.io', 'bitbucket.io', 'blogspot.com', 'wordpress.com',
               'tumblr.com', 'wixsite.com', 'weebly.com', 'myshopify.com', 'shopify.com', 'appspot.com', 'herokuapp.com',
@@ -4362,9 +4373,14 @@ jobs:
 
             /// Banks and payment sites: sessions for these are erased as soon as the tab is closed or expires.
             static const Set<String> _banking = {
-              'hdfcbank.com', 'icicibank.com', 'onlinesbi.sbi', 'sbi.co.in', 'axisbank.com', 'kotak.com',
-              'paypal.com', 'chase.com', 'wellsfargo.com', 'bankofamerica.com', 'citibank.com', 'citi.com',
-              'paytm.com', 'phonepe.com', 'coinbase.com', 'binance.com', 'revolut.com', 'wise.com', 'stripe.com',
+              'axis.bank.in', 'bandhan.bank.in', 'csb.bank.in', 'cityunionbank.bank.in', 'dcb.bank.in', 'dhan.bank.in', 'federal.bank.in', 'hdfc.bank.in', 'icici.bank.in', 'indusind.bank.in', 'idfcfirst.bank.in', 'jkb.bank.in', 'karnatakabank.bank.in', 'kvb.bank.in', 'kotak.bank.in', 'nainitalbank.bank.in', 'rbl.bank.in', 'southindianbank.bank.in', 'tmb.bank.in', 'yes.bank.in', 'idbi.bank.in',
+              'coastal.bank.in', 'kbsbank.bank.in',
+              'au.bank.in', 'capital.bank.in', 'equitas.bank.in', 'esaf.bank.in', 'suryoday.bank.in', 'ujjivansfb.bank.in', 'utkarsh.bank.in', 'slice.bank.in', 'jana.bank.in', 'shivalik.bank.in', 'unity.bank.in',
+              'airtelpayments.bank.in', 'ippbonline.bank.in', 'fino.bank.in', 'paytm.bank.in', 'jiopayments.bank.in', 'nsdlpayments.bank.in',
+              'bankofbaroda.bank.in', 'bankofindia.bank.in', 'bankofmaharashtra.bank.in', 'canarabank.bank.in', 'centralbank.bank.in', 'indianbank.bank.in', 'iob.bank.in', 'punjabandsind.bank.in', 'pnb.bank.in', 'sbi.bank.in', 'uco.bank.in', 'unionbankonline.bank.in',
+              'apgb.bank.in', 'agvb.bank.in', 'aprb.bank.in', 'bgb.bank.in', 'cgb.bank.in', 'ggb.bank.in', 'shgb.bank.in', 'hpgb.bank.in', 'jrgbank.bank.in', 'jkgrameen.bank.in', 'karnatakagb.bank.in', 'kgb.bank.in', 'mahagramin.bank.in', 'mpgb.bank.in', 'manipurrural.bank.in', 'meghalayaruralbank.bank.in', 'mrb.bank.in', 'nrb.bank.in', 'odishabank.bank.in', 'pgb.bank.in', 'pygb.bank.in', 'rgb.bank.in', 'tngb.bank.in', 'tgb.bank.in', 'tripuragramin.bank.in', 'upgb.bank.in', 'ukgb.bank.in', 'wbgb.bank.in',
+              'abbl.com', 'americanexpress.com', 'anz.com', 'barclays.bank.in', 'bofa-india.com', 'bbkindia.bank.in', 'boc.lk', 'bankofchina.com', 'scotiabank.com', 'bnpparibas.bank.in', 'citigroup.com', 'rabobank.com', 'ca-cib.com', 'ctbcbank.bank.in', 'dbs.bank.in', 'deutsche.bank.in', 'dohabank.co.in', 'emiratesnbd.bank.in', 'bankfab.com', 'firstrand.co.in', 'hsbc.bank.in', 'icbcindia.com', 'globalibk.com', 'jpmorgan.com', 'vtb.bank.in', '1qbank.com', 'kbstar.bank.in', 'mashreq.bank.in', 'mizuhogroup.com', 'mufg.jp', 'nonghyup.bank.in', 'natwestmarkets.bank.in', 'maybank.co.in', 'qnb.bank.in', 'sberbank.co.in', 'sbm.bank.in', 'shinhanglobal.com', 'societegenerale.asia', 'sonalibank.in', 'sc.bank.in', 'smbc.co.jp', 'uob.bank.in', 'wooribank.com',
+              'rbi.org.in', 'nabard.org', 'eximbankindia.in', 'nhb.org.in', 'sidbi.in'
             };
 
             static bool isBankingHost(String host) {
@@ -4991,7 +5007,7 @@ jobs:
               if (t.state != DownloadState.failed || t.autoRetries >= 3 || _disposed) return;
               t.autoRetries++;
               final n = t.autoRetries;
-              t.error = '$message. Retrying ($n/3)…';
+              t.error = '$message. Retrying ($n/3)â€¦';
               unawaited(Future<void>.delayed(Duration(seconds: 5 * n), () {
                 if (!_disposed && t.state == DownloadState.failed && t.autoRetries == n) {
                   t.state = DownloadState.queued;
@@ -6529,6 +6545,9 @@ jobs:
             bool get bankingOnlyMode => _p.getBool('bankingOnlyMode') ?? false;
             Future<void> setBankingOnlyMode(bool v) => _set('bankingOnlyMode', v);
 
+            bool get restoreLastSession => _p.getBool('restoreLastSession') ?? false;
+            Future<void> setRestoreLastSession(bool v) => _set('restoreLastSession', v);
+
             // ---- app integrity / panic ----
             bool get appLock => _p.getBool('appLock') ?? true;
             Future<void> setAppLock(bool v) => _set('appLock', v);
@@ -6855,8 +6874,8 @@ jobs:
                   title: const Text('Download file?'),
                   content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
                     Text(name, style: const TextStyle(fontWeight: FontWeight.w600)),
-                    Text('${url?.host ?? ''}${len > 0 ? '  ·  ${_size(len)}' : ''}', style: const TextStyle(color: Colors.white60, fontSize: 12)),
-                    if (risk.level != RiskLevel.low) Padding(padding: const EdgeInsets.only(top: 8), child: Text('⚠ ${risk.note}', style: const TextStyle(color: Colors.orange))),
+                    Text('${url?.host ?? ''}${len > 0 ? '  Â·  ${_size(len)}' : ''}', style: const TextStyle(color: Colors.white60, fontSize: 12)),
+                    if (risk.level != RiskLevel.low) Padding(padding: const EdgeInsets.only(top: 8), child: Text('âš  ${risk.note}', style: const TextStyle(color: Colors.orange))),
                     const SizedBox(height: 8),
                     const Text('The file is encrypted into the vault. Nothing is saved to shared storage.', style: TextStyle(fontSize: 11, color: Colors.white54)),
                   ]),
@@ -7011,7 +7030,7 @@ jobs:
                       Padding(
                         padding: const EdgeInsets.fromLTRB(16, 12, 8, 0),
                         child: Row(children: [
-                          Expanded(child: Text('Tabs · ${_c.active?.name ?? ''}', style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold))),
+                          Expanded(child: Text('Tabs Â· ${_c.active?.name ?? ''}', style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold))),
                           TextButton.icon(
                             onPressed: () {
                               Navigator.pop(ctx);
@@ -7071,6 +7090,36 @@ jobs:
               );
             }
 
+            bool _isHomePage(TabInfo? tab) {
+              if (tab == null) return true;
+              final current = Uri.tryParse(tab.url);
+              final home = Uri.tryParse(SecurityShield.homeFor(_s.searchEngine, searxBase: _s.searxBase));
+              return current != null && home != null && current.scheme == home.scheme &&
+                  current.host == home.host && (current.path.isEmpty || current.path == '/') &&
+                  !current.hasQuery && !current.hasFragment;
+            }
+
+            void _exitApp() {
+              _passwords.forget();
+              SystemNavigator.pop();
+            }
+
+            Future<void> _showTabContextMenu(TabInfo tab) async {
+              await showModalBottomSheet<void>(
+                context: context,
+                backgroundColor: kBar,
+                builder: (sheetContext) => SafeArea(
+                  child: Column(mainAxisSize: MainAxisSize.min, children: [
+                    ListTile(leading: const Icon(Icons.open_in_browser), title: Text(tab.title.isEmpty ? tab.host : tab.title), subtitle: Text(tab.host), onTap: () { Navigator.pop(sheetContext); unawaited(_c.selectTab(tab.id)); }),
+                    ListTile(leading: const Icon(Icons.link), title: const Text('Copy link'), onTap: () async { Navigator.pop(sheetContext); await Clipboard.setData(ClipboardData(text: tab.url)); _toast('Link copied'); }),
+                    ListTile(leading: const Icon(Icons.bookmark_add_outlined), title: const Text('Bookmark this page'), onTap: () { Navigator.pop(sheetContext); unawaited(_c.selectTab(tab.id).then((_) => _bookmarkThis())); }),
+                    ListTile(leading: const Icon(Icons.tab_unselected), title: const Text('Close other tabs'), onTap: () async { Navigator.pop(sheetContext); for (final other in List<TabInfo>.from(_c.tabs)) { if (other.id != tab.id) await _c.closeTab(other.id); } await _c.selectTab(tab.id); }),
+                    ListTile(leading: const Icon(Icons.close), title: const Text('Close tab'), onTap: () { Navigator.pop(sheetContext); unawaited(_c.closeTab(tab.id)); }),
+                  ]),
+                ),
+              );
+            }
+
             Future<void> _menu(String v) async {
               switch (v) {
                 case 'newTab':
@@ -7121,6 +7170,9 @@ jobs:
                 case 'lock':
                   final id = _c.activeId;
                   if (id != null) await GeckoApi.lock(id);
+                  return;
+                case 'exit':
+                  _exitApp();
                   return;
               }
             }
@@ -7192,6 +7244,11 @@ jobs:
                         unawaited(_tabAction(GeckoApi.back));
                       } else if (_c.tabs.length > 1 && t != null) {
                         unawaited(_c.closeTab(t.id));
+                      } else if (t != null && !_isHomePage(t)) {
+                        unawaited(_home());
+                      } else {
+                        _passwords.forget();
+                        SystemNavigator.pop();
                       }
                     },
                     child: Scaffold(
@@ -7219,7 +7276,7 @@ jobs:
                               child: const Row(children: [
                                 Icon(Icons.account_balance, color: Color(0xFF6EE7B7), size: 17),
                                 SizedBox(width: 8),
-                                Expanded(child: Text('BANKING-ONLY MODE ACTIVE · Only approved financial sites can open', style: TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.w700))),
+                                Expanded(child: Text('BANKING-ONLY MODE ACTIVE Â· Only approved financial sites can open', style: TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.w700))),
                               ]),
                             ),
                           if (t != null && t.loading) LinearProgressIndicator(value: t.progress > 0 ? t.progress / 100 : null, minHeight: 2, color: kGreen),
@@ -7295,7 +7352,7 @@ jobs:
                         contentPadding: EdgeInsets.zero,
                         leading: const Icon(Icons.shield_outlined, color: kGreen),
                         title: const Text('Tracker protection'),
-                        subtitle: Text('${tab.blocked} requests blocked on this tab · network blocking remains enabled'),
+                        subtitle: Text('${tab.blocked} requests blocked on this tab Â· network blocking remains enabled'),
                         trailing: const Icon(Icons.check_circle, color: kGreen),
                       ),
                       ListTile(
@@ -7358,26 +7415,52 @@ jobs:
             }
 
             Widget _topBar(IdentityInfo? a) {
+              final t = _c.selected;
+              final usable = a != null && !a.isLocked && t != null;
               return Container(
-                height: 44,
                 color: kBar,
-                padding: const EdgeInsets.symmetric(horizontal: 12),
-                child: Row(children: [
-                  InkWell(
-                    borderRadius: BorderRadius.circular(20),
-                    onTap: () => showIdentitySwitcher(context, _c),
-                    child: Padding(padding: const EdgeInsets.all(4), child: a == null ? const Icon(Icons.person) : IdentityAvatar(identity: a, size: 30)),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(child: Text(a?.name ?? 'GhostLeaf', maxLines: 1, overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600))),
-                  if (a?.temporary == true)
-                    const Padding(padding: EdgeInsets.only(right: 8), child: Chip(label: Text('PRIVATE', style: TextStyle(fontSize: 9, fontWeight: FontWeight.bold)), visualDensity: VisualDensity.compact, padding: EdgeInsets.zero)),
-                  IconButton(
-                    tooltip: 'Quick panic', visualDensity: VisualDensity.compact,
-                    icon: const Icon(Icons.local_fire_department, color: Color(0xFFEF4444), size: 21),
-                    onPressed: _quickPanic,
-                  ),
+                padding: const EdgeInsets.fromLTRB(10, 2, 10, 8),
+                child: Column(mainAxisSize: MainAxisSize.min, children: [
+                  SizedBox(height: 38, child: Row(children: [
+                    InkWell(
+                      borderRadius: BorderRadius.circular(20),
+                      onTap: () => showIdentitySwitcher(context, _c),
+                      child: Padding(padding: const EdgeInsets.all(4), child: a == null ? const Icon(Icons.person) : IdentityAvatar(identity: a, size: 28)),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(child: Text(a?.name ?? 'GhostLeaf', maxLines: 1, overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600))),
+                    if (a?.temporary == true)
+                      const Padding(padding: EdgeInsets.only(right: 8), child: Chip(label: Text('PRIVATE', style: TextStyle(fontSize: 9, fontWeight: FontWeight.bold)), visualDensity: VisualDensity.compact, padding: EdgeInsets.zero)),
+                    IconButton(tooltip: 'Quick panic', visualDensity: VisualDensity.compact,
+                      icon: const Icon(Icons.local_fire_department, color: Color(0xFFEF4444), size: 21), onPressed: _quickPanic),
+                  ])),
+                  const SizedBox(height: 5),
+                  SizedBox(height: 46, child: Row(children: [
+                    IconButton(tooltip: 'Site controls', visualDensity: VisualDensity.compact,
+                      icon: Icon(t?.secure == true ? Icons.shield : Icons.shield_outlined, color: t?.secure == true ? kGreen : Colors.orange, size: 22),
+                      onPressed: usable ? () => _showSiteControls(a, t) : null),
+                    Expanded(child: Container(
+                      height: 42,
+                      decoration: BoxDecoration(color: kCard, borderRadius: BorderRadius.circular(22)),
+                      child: TextField(
+                        controller: _urlCtl, focusNode: _urlFocus, keyboardType: TextInputType.url,
+                        textInputAction: TextInputAction.go, style: const TextStyle(fontSize: 13), onSubmitted: _submit,
+                        onTap: () {
+                          final fullUrl = _c.selected?.url ?? '';
+                          if (fullUrl.isNotEmpty) _urlCtl.text = fullUrl;
+                          _urlCtl.selection = TextSelection(baseOffset: 0, extentOffset: _urlCtl.text.length);
+                        },
+                        decoration: InputDecoration(isDense: true, hintText: 'Search or type URL',
+                          prefixIcon: Icon(t?.secure == true ? Icons.lock : Icons.search, size: 16, color: t?.secure == true ? kGreen : Colors.white54),
+                          prefixIconConstraints: const BoxConstraints(minWidth: 34),
+                          suffixIcon: IconButton(tooltip: t?.loading == true ? 'Stop' : 'Reload', visualDensity: VisualDensity.compact,
+                            onPressed: usable ? () => _tabAction(t.loading ? GeckoApi.stop : GeckoApi.reload) : null,
+                            icon: Icon(t?.loading == true ? Icons.close : Icons.refresh, size: 18)),
+                          border: InputBorder.none, contentPadding: const EdgeInsets.symmetric(horizontal: 4, vertical: 11)),
+                      ),
+                    )),
+                  ])),
                 ]),
               );
             }
@@ -7399,6 +7482,7 @@ jobs:
                 (key: 'privacy', label: 'Privacy', icon: Icons.privacy_tip_outlined, enabled: true),
                 (key: 'security', label: 'Security', icon: Icons.security, enabled: true),
                 (key: 'settings', label: 'Settings', icon: Icons.settings_outlined, enabled: true),
+                (key: 'exit', label: 'Exit GhostLeaf', icon: Icons.exit_to_app, enabled: true),
               ];
               await showModalBottomSheet<void>(
                 context: context,
@@ -7446,69 +7530,61 @@ jobs:
             }
 
             Widget _bottomBar(IdentityInfo? a, TabInfo? t) {
-              final usable = a != null && !a.isLocked && t != null;
+              final usable = a != null && !a.isLocked;
               return Container(
-                height: 56,
                 color: kBar,
-                padding: const EdgeInsets.fromLTRB(8, 5, 6, 5),
-                child: Row(children: [
-                  IconButton(
-                    tooltip: 'Site controls', visualDensity: VisualDensity.compact,
-                    icon: Icon(t?.secure == true ? Icons.shield : Icons.shield_outlined, color: t?.secure == true ? kGreen : Colors.orange, size: 23),
-                    onPressed: usable ? () => _showSiteControls(a, t) : null,
-                  ),
-                  Expanded(
-                    child: Container(
-                      height: 42,
-                      decoration: BoxDecoration(color: kCard, borderRadius: BorderRadius.circular(22)),
-                      child: TextField(
-                        controller: _urlCtl,
-                        focusNode: _urlFocus,
-                        keyboardType: TextInputType.url,
-                        textInputAction: TextInputAction.go,
-                        style: const TextStyle(fontSize: 13),
-                        onSubmitted: _submit,
-                        onTap: () {
-                          final fullUrl = _c.selected?.url ?? '';
-                          if (fullUrl.isNotEmpty) _urlCtl.text = fullUrl;
-                          _urlCtl.selection = TextSelection(baseOffset: 0, extentOffset: _urlCtl.text.length);
-                        },
-                        decoration: InputDecoration(
-                          isDense: true,
-                          hintText: 'Search or enter address',
-                          prefixIcon: Icon(t?.secure == true ? Icons.lock : Icons.search, size: 16, color: t?.secure == true ? kGreen : Colors.white54),
-                          prefixIconConstraints: const BoxConstraints(minWidth: 34),
-                          suffixIcon: IconButton(
-                            tooltip: t?.loading == true ? 'Stop' : 'Reload',
-                            visualDensity: VisualDensity.compact,
-                            onPressed: usable ? () => _tabAction(t.loading ? GeckoApi.stop : GeckoApi.reload) : null,
-                            icon: Icon(t?.loading == true ? Icons.close : Icons.refresh, size: 18),
-                          ),
-                          border: InputBorder.none,
-                          contentPadding: const EdgeInsets.symmetric(horizontal: 4, vertical: 11),
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 5),
-                  InkWell(
-                    borderRadius: BorderRadius.circular(8),
-                    onTap: a == null || a.isLocked ? null : _showTabs,
-                    child: Container(
-                      width: 34, height: 34, alignment: Alignment.center,
-                      decoration: BoxDecoration(border: Border.all(color: Colors.white54), borderRadius: BorderRadius.circular(8)),
-                      child: Text('${_c.tabs.length}', style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
-                    ),
-                  ),
-                  IconButton(
-                    tooltip: 'More options',
-                    visualDensity: VisualDensity.compact,
-                    icon: const Icon(Icons.more_vert),
-                    onPressed: () => _showOverflow(a, t),
-                  ),
+                child: Column(mainAxisSize: MainAxisSize.min, children: [
+                  if (_showTabStrip) SizedBox(height: 54, child: Row(children: [
+                    IconButton(tooltip: 'Collapse tab strip', visualDensity: VisualDensity.compact,
+                      onPressed: () => setState(() => _showTabStrip = false), icon: const Icon(Icons.keyboard_arrow_down, size: 25)),
+                    Expanded(child: ListView.separated(
+                      scrollDirection: Axis.horizontal,
+                      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+                      itemCount: _c.tabs.length,
+                      separatorBuilder: (_, __) => const SizedBox(width: 7),
+                      itemBuilder: (context, index) {
+                        final tab = _c.tabs[index];
+                        final selected = tab.id == t?.id;
+                        return GestureDetector(
+                          onTap: () => unawaited(_c.selectTab(tab.id)),
+                          onLongPress: () => _showTabContextMenu(tab),
+                          child: Container(width: 42, height: 40, decoration: BoxDecoration(
+                            color: selected ? const Color(0xFF1F4B5B) : kCard,
+                            shape: BoxShape.circle,
+                            border: Border.all(color: selected ? kGreen : Colors.white24, width: selected ? 2 : 1)),
+                            alignment: Alignment.center,
+                            child: Icon(tab.secure ? Icons.shield : Icons.public, size: 19, color: selected ? kGreen : Colors.white70)),
+                        );
+                      },
+                    )),
+                    IconButton(tooltip: 'New tab', onPressed: usable ? () => _c.newTab() : null,
+                      icon: const Icon(Icons.add_circle_outline, size: 29)),
+                    const SizedBox(width: 3),
+                  ])),
+                  if (_showTabStrip) const Divider(height: 1, color: Colors.white12),
+                  if (!_showTabStrip) Align(alignment: Alignment.centerLeft, child: IconButton(tooltip: 'Expand tab strip', onPressed: () => setState(() => _showTabStrip = true), icon: const Icon(Icons.keyboard_arrow_up))),
+                  SizedBox(height: 54, child: Row(mainAxisAlignment: MainAxisAlignment.spaceAround, children: [
+                    _navButton(Icons.home_outlined, 'Home', usable ? _home : null),
+                    _navButton(Icons.bookmark_border, 'Bookmark', usable ? _bookmarkThis : null),
+                    _navButton(Icons.search, 'Search', usable ? () { _urlFocus.requestFocus(); } : null),
+                    _navButton(Icons.tab, 'Tabs', usable ? _showTabs : null),
+                    _navButton(Icons.more_vert, 'More', () => _showOverflow(a, t)),
+                  ])),
                 ]),
               );
             }
+
+            Widget _navButton(IconData icon, String label, VoidCallback? onPressed) {
+              return Expanded(child: InkWell(
+                onTap: onPressed,
+                child: SizedBox(height: 54, child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+                  Icon(icon, size: 23, color: onPressed == null ? Colors.white30 : Colors.white),
+                  const SizedBox(height: 2),
+                  Text(label, style: TextStyle(fontSize: 9, color: onPressed == null ? Colors.white30 : Colors.white70)),
+                ])),
+              ));
+            }
+
           }
           GHOSTLEAF_EOF
 
@@ -7645,7 +7721,7 @@ jobs:
                           if (i.temporary) const Padding(padding: EdgeInsets.only(left: 6), child: Chip(label: Text('temporary', style: TextStyle(fontSize: 10)), visualDensity: VisualDensity.compact)),
                           if (i.hasLock) Padding(padding: const EdgeInsets.only(left: 6), child: Icon(i.isLocked ? Icons.lock : Icons.lock_open, size: 16, color: Colors.white54)),
                         ]),
-                        subtitle: Text('${i.tabCount} tab${i.tabCount == 1 ? '' : 's'}${i.id == c.activeId ? ' · current' : ''}', style: const TextStyle(fontSize: 12)),
+                        subtitle: Text('${i.tabCount} tab${i.tabCount == 1 ? '' : 's'}${i.id == c.activeId ? ' Â· current' : ''}', style: const TextStyle(fontSize: 12)),
                         selected: i.id == c.activeId,
                         onTap: () async {
                           Navigator.pop(ctx);
@@ -8206,7 +8282,7 @@ jobs:
                       subtitle: Text([
                         widget.controller.identities.where((i) => i.id == e['identity']).map((i) => i.name).join(),
                         (e['detail'] ?? '').toString(),
-                      ].where((s) => s.isNotEmpty).join(' · ')),
+                      ].where((s) => s.isNotEmpty).join(' Â· ')),
                       trailing: Text(when(e['ts']), style: const TextStyle(fontSize: 11, color: Colors.white38)),
                     ),
                   const SizedBox(height: 24),
@@ -8254,7 +8330,7 @@ jobs:
                       const Text('Strict integrity mode is on, so GhostLeaf will not run in this state:',
                           style: TextStyle(color: Colors.white70)),
                       const SizedBox(height: 12),
-                      for (final f in report.findings) Padding(padding: const EdgeInsets.only(bottom: 4), child: Text('• $f')),
+                      for (final f in report.findings) Padding(padding: const EdgeInsets.only(bottom: 4), child: Text('â€¢ $f')),
                       const Spacer(),
                       FilledButton(onPressed: onExit, child: const Text('Exit')),
                     ]),
@@ -8327,7 +8403,7 @@ jobs:
                       Padding(
                         padding: const EdgeInsets.only(bottom: 12),
                         child: SelectableText(
-                          b.tag == 'LI' ? '•  ${b.text}' : b.text,
+                          b.tag == 'LI' ? 'â€¢  ${b.text}' : b.text,
                           textScaler: TextScaler.linear(_scale),
                           style: _style(b.tag),
                         ),
@@ -8501,17 +8577,17 @@ jobs:
                   break;
                 case DownloadState.running:
                   status = '${formatBytes(t.received)} / ${t.total > 0 ? formatBytes(t.total) : '?'}'
-                      '  •  ${formatBytes(t.bytesPerSec)}/s  •  ETA ${formatEta(t.etaSeconds)}'
-                      '${t.connections > 1 ? '  •  ${t.connections} connections' : ''}';
+                      '  â€¢  ${formatBytes(t.bytesPerSec)}/s  â€¢  ETA ${formatEta(t.etaSeconds)}'
+                      '${t.connections > 1 ? '  â€¢  ${t.connections} connections' : ''}';
                   break;
                 case DownloadState.paused:
                   status = 'Paused at ${formatBytes(t.received)}';
                   break;
                 case DownloadState.finishing:
-                  status = 'Encrypting into vault…';
+                  status = 'Encrypting into vaultâ€¦';
                   break;
                 case DownloadState.done:
-                  status = 'Sealed in vault  •  ${formatBytes(t.total)}';
+                  status = 'Sealed in vault  â€¢  ${formatBytes(t.total)}';
                   break;
                 case DownloadState.failed:
                   status = t.error ?? 'Failed';
@@ -8538,7 +8614,7 @@ jobs:
                     if (t.sha256 != null)
                       SelectableText('SHA-256 ${t.sha256}', style: const TextStyle(fontSize: 10, color: Colors.white54)),
                     if (risky)
-                      Text('⚠ ${t.risk.note}',
+                      Text('âš  ${t.risk.note}',
                           style: TextStyle(fontSize: 12, color: t.risk.level == RiskLevel.high ? const Color(0xFFF87171) : Colors.orange)),
                     Row(mainAxisAlignment: MainAxisAlignment.end, children: [
                       if (t.state == DownloadState.running || t.state == DownloadState.queued)
@@ -8591,7 +8667,7 @@ jobs:
                     color: kCard,
                     child: ListTile(
                       title: Text(e.name, maxLines: 2, overflow: TextOverflow.ellipsis),
-                      subtitle: Text('${formatBytes(e.size)}  •  ${e.sha256.length >= 12 ? e.sha256.substring(0, 12) : e.sha256}…'),
+                      subtitle: Text('${formatBytes(e.size)}  â€¢  ${e.sha256.length >= 12 ? e.sha256.substring(0, 12) : e.sha256}â€¦'),
                       trailing: Row(mainAxisSize: MainAxisSize.min, children: [
                         if (kind != null)
                           IconButton(
@@ -8673,12 +8749,14 @@ jobs:
                         padding: const EdgeInsets.symmetric(horizontal: 16),
                         child: TextField(
                           controller: _doh,
-                          decoration: const InputDecoration(labelText: 'DoH URL (https://…/dns-query)'),
+                          decoration: const InputDecoration(labelText: 'DoH URL (https://â€¦/dns-query)'),
                           keyboardType: TextInputType.url,
                           onSubmitted: s.setDohCustom,
                           onEditingComplete: () => s.setDohCustom(_doh.text),
                         ),
                       ),
+                    _header('Startup'),
+                    SwitchListTile(title: const Text('Restore last session'), subtitle: const Text('Off by default: GhostLeaf opens a fresh home tab after a full app restart.'), value: s.restoreLastSession, onChanged: s.setRestoreLastSession),
                     _header('Search'),
                     _dropdown<SearchEngine>('Search engine', s.searchEngine,
                         {for (final e in SearchEngine.values) e: e.label}, s.setSearchEngine),
@@ -8687,7 +8765,7 @@ jobs:
                         padding: const EdgeInsets.symmetric(horizontal: 16),
                         child: TextField(
                           controller: _searx,
-                          decoration: const InputDecoration(labelText: 'SearXNG instance (https://…)'),
+                          decoration: const InputDecoration(labelText: 'SearXNG instance (https://â€¦)'),
                           keyboardType: TextInputType.url,
                           onSubmitted: s.setSearxBase,
                           onEditingComplete: () => s.setSearxBase(_searx.text),
@@ -8702,12 +8780,12 @@ jobs:
                     const ListTile(
                       leading: Icon(Icons.block, color: kGreen),
                       title: Text('Network tracker blocking'),
-                      subtitle: Text('Always on · Tens of thousands of bundled ad, tracker and malware host rules. No rule downloads or remote code; rules change with signed app releases.'),
+                      subtitle: Text('Always on Â· Tens of thousands of bundled ad, tracker and malware host rules. No rule downloads or remote code; rules change with signed app releases.'),
                     ),
                     const ListTile(
                       leading: Icon(Icons.extension, color: kGreen),
                       title: Text('Third-party extensions'),
-                      subtitle: Text('Not supported. Only GhostLeaf’s built-in page-tools and tracker-filter extension is installed.'),
+                      subtitle: Text('Not supported. Only GhostLeafâ€™s built-in page-tools and tracker-filter extension is installed.'),
                     ),
                     const ListTile(
                       leading: Icon(Icons.warning_amber_rounded, color: kGreen),
@@ -8824,7 +8902,7 @@ jobs:
           }
 
           class _PrivacyScreenState extends State<PrivacyScreen> {
-            String _dns = '…';
+            String _dns = 'â€¦';
 
             @override
             void initState() {
@@ -8858,7 +8936,7 @@ jobs:
                   builder: (context, _) => ListView(children: [
                     Padding(
                       padding: const EdgeInsets.all(16),
-                      child: Text('${widget.identity?.name ?? 'No identity'} — counters for this session only. Nothing here is saved or sent anywhere.',
+                      child: Text('${widget.identity?.name ?? 'No identity'} â€” counters for this session only. Nothing here is saved or sent anywhere.',
                           style: const TextStyle(color: Colors.white70)),
                     ),
                     _stat('Trackers and unsafe navigations blocked', widget.stats.blockedNavigations),
@@ -8887,7 +8965,7 @@ jobs:
                     _row('App integrity', i.clean ? 'Clean' : 'Issues found', good: i.clean),
                     if (i.certOk == null) _row('Release signature check', 'Not configured', good: false),
                     for (final f in i.findings)
-                      Padding(padding: const EdgeInsets.fromLTRB(16, 0, 16, 6), child: Text('• $f', style: const TextStyle(color: Colors.orange, fontSize: 12))),
+                      Padding(padding: const EdgeInsets.fromLTRB(16, 0, 16, 6), child: Text('â€¢ $f', style: const TextStyle(color: Colors.orange, fontSize: 12))),
                     const SizedBox(height: 24),
                   ]),
                 ),
@@ -8952,7 +9030,7 @@ jobs:
                   Text('Cookies stored: ${r.cookies}'),
                   Text('Blocked by the engine on this page: ${r.blockedByEngine}'),
                   const Text('HTTPS: enforced'),
-                  for (final n in r.notes) Padding(padding: const EdgeInsets.only(top: 6), child: Text('⚠ $n', style: const TextStyle(color: Colors.orange))),
+                  for (final n in r.notes) Padding(padding: const EdgeInsets.only(top: 6), child: Text('âš  $n', style: const TextStyle(color: Colors.orange))),
                   const SizedBox(height: 8),
                   const Text('Computed on-device from what this page loaded.', style: TextStyle(fontSize: 11, color: Colors.white38)),
                 ]),
@@ -9577,7 +9655,7 @@ jobs:
               test('RFC 5987 filename*', () {
                 final n = FileNamer.fromHeaders(
                     url: Uri.parse('https://x.com/d'), contentDisposition: "attachment; filename*=UTF-8''na%C3%AFve%20file.txt");
-                expect(n, 'naïve file.txt');
+                expect(n, 'naÃ¯ve file.txt');
               });
               test('quoted filename', () {
                 expect(FileNamer.fromHeaders(url: Uri.parse('https://x.com/d'), contentDisposition: 'attachment; filename="a b.pdf"'),
@@ -9631,9 +9709,17 @@ jobs:
               ]) {
                 test('allows $h', () => expect(ThreatHeuristics.assess(h).suspicious, isFalse));
               }
-              test('banking hosts', () {
-                expect(ThreatHeuristics.isBankingHost('netbanking.hdfcbank.com'), isTrue);
-                expect(ThreatHeuristics.isBankingHost('example.com'), isFalse);
+              test('RBI India bank domains and subdomains', () {
+                for (final host in [
+                  'netbanking.hdfc.bank.in', 'retail.sbi.bank.in', 'login.icici.bank.in',
+                  'internetbanking.canarabank.bank.in', 'mobile.jana.bank.in', 'login.pnb.bank.in',
+                  'www.apgb.bank.in', 'www.hsbc.bank.in', 'www.dbs.bank.in', 'www.rbi.org.in',
+                ]) {
+                  expect(ThreatHeuristics.isBankingHost(host), isTrue, reason: host);
+                }
+                for (final host in ['example.com', 'fakebank.bank.in', 'paypal.com', 'coinbase.com']) {
+                  expect(ThreatHeuristics.isBankingHost(host), isFalse, reason: host);
+                }
               });
             });
           }
