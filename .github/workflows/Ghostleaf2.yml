@@ -9819,7 +9819,7 @@ jobs:
           set -euo pipefail
           cd android
           ./gradlew :app:dependencyInsight --dependency com.google.guava:guava --configuration releaseRuntimeClasspath | tee ../guava-dependency-insight.txt
-          grep -q '33.7.2-android' ../guava-dependency-insight.txt
+          grep -q '33.8.0-android' ../guava-dependency-insight.txt
       - name: Run Android JVM security policy tests
         run: |
           set -euo pipefail
