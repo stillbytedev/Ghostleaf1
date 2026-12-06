@@ -6579,8 +6579,10 @@ jobs:
 
           mkdir -p "$(dirname lib/ui/gecko_view.dart)"
           cat > lib/ui/gecko_view.dart <<'GHOSTLEAF_EOF'
+          import 'package:flutter/foundation.dart';
           import 'package:flutter/gestures.dart';
           import 'package:flutter/material.dart';
+          import 'package:flutter/rendering.dart';
           import 'package:flutter/services.dart';
 
           /// Shows one native GeckoView. The tab is chosen by id and checked natively: a tab of another identity renders nothing.
@@ -6631,6 +6633,7 @@ jobs:
 
           import '../services/gecko_api.dart';
           import '../services/identity_controller.dart';
+          import '../services/settings_store.dart';
           import 'screens.dart';
 
           const Map<String, IconData> kIdentityIcons = {
