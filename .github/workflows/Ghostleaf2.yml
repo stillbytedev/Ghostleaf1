@@ -68,7 +68,7 @@ jobs:
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
         with: { flutter-version: '${{ env.FLUTTER_VERSION }}', channel: stable, cache: true }
 
-      - name: Install and verify Android SDK 37
+      - name: Install and verify Android SDK 37.2
         shell: bash
         run: |
           set -euo pipefail
@@ -78,16 +78,16 @@ jobs:
           # Accept licenses without allowing yes's expected SIGPIPE to clutter the log.
           yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
 
-          # API 37 uses the android-37.0 package identifier; it is not an extension package.
-          "$SDKMANAGER" "platforms;android-37.0" "build-tools;37.0.0" "platform-tools"
+          # GeckoView 161 requires compiling against API 37.2 (a minor SDK release).
+          "$SDKMANAGER" "platforms;android-37.2" "build-tools;37.0.0" "platform-tools"
 
-          test -f "$ANDROID_HOME/platforms/android-37.0/android.jar" || {
-            echo '::error::Android API 37.0 platform was not installed'
+          test -f "$ANDROID_HOME/platforms/android-37.2/android.jar" || {
+            echo '::error::Android API 37.2 platform was not installed'
             ls -la "$ANDROID_HOME/platforms"
             exit 1
           }
 
-          "$SDKMANAGER" --list_installed | grep -E 'platforms;android-37.0|build-tools;37.0.0'
+          "$SDKMANAGER" --list_installed | grep -E 'platforms;android-37.2|build-tools;37.0.0'
 
       - name: Generate Android scaffold
         run: |
@@ -8621,9 +8621,11 @@ jobs:
           cat >> android/app/build.gradle.kts <<'GHOSTLEAF_EOF'
 
           android {
-              compileSdk = 37
+              compileSdk {
+                  version = release(37) { minorApiLevel = 2 }
+              }
               defaultConfig {
-                  // Compile against Android API 37.
+                  // Compile SDK is set above (API 37.2).
                   minSdk = 26
               }
               packaging {
