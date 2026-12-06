@@ -293,18 +293,96 @@ jobs:
           } catch (_) { return false; }
             return false;
           }
-          // Stops web pages from probing the router, localhost and other devices on the local network.
+          // Keep this classifier aligned with GhostleafNetworkPolicy in MainActivity.kt.
+          // URL.hostname canonicalizes legacy IPv4 forms before this code sees them.
+          function isPrivateIpv4(octets) {
+            if (!octets || octets.length !== 4) return false;
+            const a = octets[0], b = octets[1], c = octets[2];
+            return a === 0 || a === 10 || a === 127 || a >= 224 ||
+              (a === 100 && b >= 64 && b <= 127) ||
+              (a === 169 && b === 254) ||
+              (a === 172 && b >= 16 && b <= 31) ||
+              (a === 192 && b === 168) ||
+              (a === 192 && b === 0 && (c === 0 || c === 2)) ||
+              (a === 198 && (b === 18 || b === 19)) ||
+              (a === 198 && b === 51 && c === 100) ||
+              (a === 203 && b === 0 && c === 113);
+          }
+
+          function parseIpv4(host) {
+            const m = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+            if (!m) return null;
+            const values = m.slice(1).map(Number);
+            return values.every((v) => Number.isInteger(v) && v >= 0 && v <= 255) ? values : null;
+          }
+
+          // Parse an IPv6 literal into eight 16-bit groups without DNS or platform APIs.
+          function parseIpv6(host) {
+            let value = host.toLowerCase();
+            if (!value || value.indexOf('%') !== -1) return null;
+            if (value.indexOf('.') !== -1) {
+              const colon = value.lastIndexOf(':');
+              if (colon < 0) return null;
+              const v4 = parseIpv4(value.slice(colon + 1));
+              if (!v4) return null;
+              const high = ((v4[0] << 8) | v4[1]).toString(16);
+              const low = ((v4[2] << 8) | v4[3]).toString(16);
+              value = value.slice(0, colon + 1) + high + ':' + low;
+            }
+            if ((value.match(/::/g) || []).length > 1) return null;
+            let groups;
+            if (value.indexOf('::') !== -1) {
+              const halves = value.split('::');
+              const left = halves[0] ? halves[0].split(':') : [];
+              const right = halves[1] ? halves[1].split(':') : [];
+              const zeros = 8 - left.length - right.length;
+              if (zeros < 1) return null;
+              groups = left.concat(new Array(zeros).fill('0'), right);
+            } else {
+              groups = value.split(':');
+              if (groups.length !== 8) return null;
+            }
+            if (groups.length !== 8 || groups.some((g) => !/^[0-9a-f]{1,4}$/.test(g))) return null;
+            return groups.map((g) => parseInt(g, 16));
+          }
+
+          function ipv4FromGroups(groups) {
+            return [groups[6] >>> 8, groups[6] & 255, groups[7] >>> 8, groups[7] & 255];
+          }
+
+          // Stops web pages from probing localhost, private networks and special-use destinations.
           function isLocalRequest(rawUrl) {
             try {
               const h = new URL(rawUrl).hostname.toLowerCase().replace(/\.$/, '');
-              if (h === 'localhost' || /\.(localhost|local|lan|internal|intranet|home\.arpa)$/.test(h)) return true;
-              if (h.startsWith('[')) return /^\[(::\]|::1\]|::ffff:|f[cd][0-9a-f]{2}:|fe[89ab][0-9a-f]:)/.test(h);
-              const m = h.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
-              if (!m) return false;
-              const a = Number(m[1]), b = Number(m[2]);
-              return a === 0 || a === 10 || a === 127 || a >= 224 || (a === 100 && b >= 64 && b <= 127) ||
-                (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
-            } catch (_) { return false; }
+              if (h === 'localhost' || /\.(localhost|local|localdomain|lan|internal|intranet|home\.arpa)$/.test(h)) return true;
+
+              const v4 = parseIpv4(h);
+              if (v4) return isPrivateIpv4(v4);
+              if (h.indexOf(':') === -1) return false;
+
+              const ip = parseIpv6(h.replace(/^\[|\]$/g, ''));
+              if (!ip) return true; // Fail closed for malformed IPv6 literals.
+
+              // IPv4-mapped IPv6 (::ffff:a.b.c.d).
+              if (ip.slice(0, 5).every((v) => v === 0) && ip[5] === 0xffff) {
+                return isPrivateIpv4(ipv4FromGroups(ip));
+              }
+
+              // NAT64 well-known prefix 64:ff9b::/96 and local-use prefix 64:ff9b:1::/48.
+              const nat64WellKnown = ip[0] === 0x0064 && ip[1] === 0xff9b && ip.slice(2, 6).every((v) => v === 0);
+              const nat64LocalUse = ip[0] === 0x0064 && ip[1] === 0xff9b && ip[2] === 0x0001;
+              if (nat64LocalUse) return true;
+              if (nat64WellKnown) return isPrivateIpv4(ipv4FromGroups(ip));
+
+              // Unspecified, loopback, ULA, link-local, site-local and multicast.
+              if (ip.every((v) => v === 0) || (ip.slice(0, 7).every((v) => v === 0) && ip[7] === 1)) return true;
+              if (ip.slice(0, 6).every((v) => v === 0)) return isPrivateIpv4(ipv4FromGroups(ip)); // deprecated ::/96 compatibility form
+              if ((ip[0] & 0xfe00) === 0xfc00) return true; // fc00::/7
+              if ((ip[0] & 0xffc0) === 0xfe80) return true; // fe80::/10
+              if ((ip[0] & 0xffc0) === 0xfec0) return true; // deprecated site-local fec0::/10
+              if ((ip[0] & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+              return false;
+            } catch (_) { return true; }
           }
           browser.webRequest.onBeforeRequest.addListener(
             (details) => isLocalRequest(details.url) || isBlockedRequest(details.url) ? { cancel: true } : {},
