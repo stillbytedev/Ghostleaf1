@@ -10,6 +10,10 @@ name: GhostLeaf (single-file build)
 #
 # Security scope: this build includes Gecko Fission, per-identity Gecko storage contexts, local
 # WebRequest host blocking, heuristic phishing checks, Domain Lock, and optional banking-only mode.
+# Ad blocking: host list (built-in + StevenBlack), URL-pattern rules, cosmetic CSS and best-effort YouTube
+# ad removal (response pruning, player hooks, skip fallback). YouTube changes often, so no guarantee.
+# Threat feeds: free public phishing and malware host lists (URLhaus, Phishing.Database) are downloaded at
+# build time and checked offline on the device. They are only as fresh as your last build.
 # It does NOT claim adblock-rust/uBlock-level filtering, AI-model phishing detection, passkeys-only
 # enforcement, a remote-isolation service, or an in-app updater. Those require additional audited
 # native modules/services; this workflow deliberately does not add fake switches for them.
@@ -197,7 +201,10 @@ jobs:
               '.fc-consent-root', '.truste_overlay', '.qc-cmp2-container', '.osano-cm-window', '.termly-styles-root',
               '[id^="sp_message_container"]', '[class*="cookie-banner"]', '[class*="cookieBanner"]', '[class*="consent-banner"]',
               '[aria-label="cookieconsent"]', 'ins.adsbygoogle', '[id^="google_ads_iframe"]', '.ad-slot', '.ad-container',
-              '[data-ad-slot]', '[class*="advert-"]'
+              '[data-ad-slot]', '[class*="advert-"]', '[id^="div-gpt-ad"]', '[id^="google_ads"]', '.adsbygoogle',
+              'iframe[src*="doubleclick.net"]', 'iframe[src*="googlesyndication.com"]', 'iframe[src*="amazon-adsystem.com"]',
+              '.advertisement', '.ad-banner', '.ad-wrapper', '.adbox', '[aria-label="Advertisement"]', '[aria-label="advertisement"]',
+              '[id*="taboola"]', '[class*="taboola"]', '.OUTBRAIN', '[data-widget-id^="outbrain"]'
             ].join(',') + '{display:none !important;}';
 
             function setCosmetic(on) {
@@ -257,12 +264,123 @@ jobs:
           })();
           GHOSTLEAF_EOF
 
+          mkdir -p "$(dirname android/app/src/main/assets/ghostleaf/youtube.js)"
+          cat > android/app/src/main/assets/ghostleaf/youtube.js <<'GHOSTLEAF_EOF'
+          (function () {
+            'use strict';
+            if (window.__ghostleafYt) { return; }
+            window.__ghostleafYt = true;
+
+            // Layer 1 (runs in the page): drop ad payloads from player data before YouTube's player reads them.
+            function pageHook() {
+              if (window.__glYt) { return; }
+              window.__glYt = 1;
+              var KEYS = ['adPlacements', 'playerAds', 'adSlots'];
+              function prune(o) {
+                try {
+                  if (o && typeof o === 'object') {
+                    for (var i = 0; i < KEYS.length; i++) {
+                      if (KEYS[i] in o) { o[KEYS[i]] = []; }
+                    }
+                    if (o.playerResponse && typeof o.playerResponse === 'object') { prune(o.playerResponse); }
+                  }
+                } catch (e) { /* frozen object */ }
+                return o;
+              }
+              var parse = JSON.parse;
+              JSON.parse = function () { return prune(parse.apply(this, arguments)); };
+              try {
+                var json = Response.prototype.json;
+                Response.prototype.json = function () { return json.apply(this, arguments).then(prune); };
+              } catch (e) { /* no Response */ }
+              try {
+                var held;
+                Object.defineProperty(window, 'ytInitialPlayerResponse', {
+                  configurable: true,
+                  get: function () { return held; },
+                  set: function (v) { held = prune(v); }
+                });
+              } catch (e) { /* already defined */ }
+            }
+
+            function inject() {
+              var code = '(' + pageHook.toString() + ')();';
+              var root = document.documentElement || document;
+              try {
+                var s = document.createElement('script');
+                s.textContent = code;
+                root.appendChild(s);
+                s.remove();
+              } catch (e) { /* fall through to blob */ }
+              var ok = false;
+              try { ok = !!(window.wrappedJSObject && window.wrappedJSObject.__glYt); } catch (e) { /* no xray access */ }
+              if (ok) { return; }
+              try {
+                var url = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+                var b = document.createElement('script');
+                b.src = url;
+                b.onload = b.onerror = function () { b.remove(); URL.revokeObjectURL(url); };
+                root.appendChild(b);
+              } catch (e) { /* page CSP forbids both; the other layers still run */ }
+            }
+            inject();
+
+            // Layer 2: hide ad containers, banners and the "ad blockers are not allowed" wall.
+            var CSS = [
+              '#masthead-ad', '#player-ads', '.video-ads', '.ytp-ad-overlay-container', '.ytp-ad-overlay-slot',
+              'ytd-ad-slot-renderer', 'ytd-in-feed-ad-layout-renderer', 'ytd-banner-promo-renderer',
+              'ytd-statement-banner-renderer', 'ytd-display-ad-renderer', 'ytd-promoted-sparkles-web-renderer',
+              'ytd-promoted-video-renderer', 'ytd-companion-slot-renderer', 'ytd-action-companion-ad-renderer',
+              'ytd-player-legacy-desktop-watch-ads-renderer', 'ytd-brand-video-singleton-renderer',
+              'ytd-engagement-panel-section-list-renderer[target-id="engagement-panel-ads"]',
+              'ytd-enforcement-message-view-model', 'ytd-popup-container:has(ytd-enforcement-message-view-model)',
+              'ytm-promoted-sparkles-web-renderer', 'ytm-promoted-video-renderer', 'ytm-companion-slot',
+              'ytm-statement-banner-renderer', 'ad-slot-renderer', 'ytm-brand-video-singleton-renderer'
+            ].join(',') + '{display:none !important;}';
+            try {
+              var st = document.createElement('style');
+              st.textContent = CSS;
+              (document.head || document.documentElement).appendChild(st);
+            } catch (e) { /* no document element yet */ }
+
+            // Layer 3: if an ad still starts, mute it, jump to its end and press any skip button.
+            var SKIP = '.ytp-skip-ad-button, .ytp-ad-skip-button, .ytp-ad-skip-button-modern, ' +
+              '.ytp-ad-skip-button-container button, .videoAdUiSkipButton, .ytp-ad-overlay-close-button';
+            var saved = null;
+            function tick() {
+              try {
+                var player = document.querySelector('.html5-video-player');
+                var video = document.querySelector('video.html5-main-video') || document.querySelector('video');
+                if (!player || !video) { return; }
+                if (player.classList.contains('ad-showing')) {
+                  if (!saved) { saved = { muted: video.muted }; }
+                  video.muted = true;
+                  if (isFinite(video.duration) && video.duration > 0) { video.currentTime = video.duration; }
+                  var btns = document.querySelectorAll(SKIP);
+                  for (var i = 0; i < btns.length; i++) { btns[i].click(); }
+                } else if (saved) {
+                  video.muted = saved.muted;
+                  saved = null;
+                }
+                var wall = document.querySelector('ytd-enforcement-message-view-model');
+                if (wall) {
+                  wall.remove();
+                  var back = document.querySelector('tp-yt-iron-overlay-backdrop');
+                  if (back) { back.remove(); }
+                  if (video.paused) { video.play().catch(function () { /* needs a gesture */ }); }
+                }
+              } catch (e) { /* page mid-navigation */ }
+            }
+            setInterval(tick, 300);
+          })();
+          GHOSTLEAF_EOF
+
           mkdir -p "$(dirname android/app/src/main/assets/ghostleaf/manifest.json)"
           cat > android/app/src/main/assets/ghostleaf/manifest.json <<'GHOSTLEAF_EOF'
           {
             "manifest_version": 2,
             "name": "GhostLeaf page tools",
-            "version": "2.0",
+            "version": "2.1",
             "description": "Built-in privacy and page tools. No third-party add-ons or remote code.",
             "browser_specific_settings": { "gecko": { "id": "ghostleaf@ghostleaf.app" } },
             "permissions": ["nativeMessaging", "nativeMessagingFromContent", "geckoViewAddons", "webRequest", "webRequestBlocking", "<all_urls>"],
@@ -273,6 +391,12 @@ jobs:
                 "js": ["content.js"],
                 "run_at": "document_start",
                 "all_frames": false
+              },
+              {
+                "matches": ["https://*.youtube.com/*", "https://*.youtube-nocookie.com/*"],
+                "js": ["youtube.js"],
+                "run_at": "document_start",
+                "all_frames": true
               }
             ]
           }
@@ -384,8 +508,133 @@ jobs:
               return false;
             } catch (_) { return true; }
           }
+          // ---- Extra ad blocking: URL patterns (host list above only matches whole domains) ----
+          const AD_URL_PATTERNS = [
+            /\/pagead\//, /\/gampad\/ads/, /pubads_impl/, /\/adsbygoogle\.js/, /\/securepubads\./,
+            /\/ads\/ga-audiences/, /\/prebid(?:[.\-\w]*)\.js(?:\?|$)/
+          ];
+          const YT_AD_URL_PATTERNS = [/\/api\/stats\/ads/, /\/ptracking(?:\?|$)/, /\/get_midroll_info/, /\/pagead\//];
+          const AD_REQUEST_TYPES = new Set(['script', 'image', 'imageset', 'sub_frame', 'xmlhttprequest', 'ping', 'beacon', 'stylesheet']);
+
+          function isYoutubeHost(h) {
+            return h === 'youtube.com' || h.endsWith('.youtube.com') || h === 'youtube-nocookie.com' || h.endsWith('.youtube-nocookie.com');
+          }
+
+          function isAdUrl(details) {
+            if (!AD_REQUEST_TYPES.has(details.type)) return false;
+            try {
+              const u = new URL(details.url);
+              const target = u.pathname + u.search;
+              const list = isYoutubeHost(u.hostname.toLowerCase()) ? YT_AD_URL_PATTERNS : AD_URL_PATTERNS;
+              return list.some((re) => re.test(target)) || (list !== AD_URL_PATTERNS && AD_URL_PATTERNS.some((re) => re.test(target)));
+            } catch (_) { return false; }
+          }
+
+          // ---- YouTube: rename ad keys inside player responses so the player never sees any ads to play ----
+          function ytResponseNeedsFilter(rawUrl, type) {
+            try {
+              const u = new URL(rawUrl);
+              if (!isYoutubeHost(u.hostname.toLowerCase())) return false;
+              const p = u.pathname;
+              if (type === 'main_frame' || type === 'sub_frame') {
+                return p === '/watch' || p.startsWith('/shorts/') || p.startsWith('/embed/') || p.startsWith('/live/');
+              }
+              if (type === 'xmlhttprequest') {
+                return p.startsWith('/youtubei/v1/player') || p.startsWith('/youtubei/v1/next') ||
+                  p.startsWith('/youtubei/v1/reel/') || p.startsWith('/youtubei/v1/get_watch');
+              }
+            } catch (_) { /* ignore */ }
+            return false;
+          }
+
+          function pruneYoutubeText(text) {
+            return text.replace(/(\\?)"(adPlacements|playerAds|adSlots)(\\?)"\s*:/g, '$1"gl_$2$3":');
+          }
+
+          function filterYoutube(details) {
+            if (typeof browser.webRequest.filterResponseData !== 'function') return {};
+            if (!ytResponseNeedsFilter(details.url, details.type)) return {};
+            try {
+              const filter = browser.webRequest.filterResponseData(details.requestId);
+              const decoder = new TextDecoder('utf-8');
+              const encoder = new TextEncoder();
+              let text = '';
+              filter.ondata = (e) => { text += decoder.decode(e.data, { stream: true }); };
+              filter.onstop = () => {
+                text += decoder.decode();
+                try { filter.write(encoder.encode(pruneYoutubeText(text))); } catch (_) { /* stream already closed */ }
+                try { filter.close(); } catch (_) { /* ignore */ }
+              };
+              filter.onerror = () => { /* page continues with whatever arrived */ };
+            } catch (_) { /* filtering unavailable; content script layers still run */ }
+            return {};
+          }
           browser.webRequest.onBeforeRequest.addListener(
-            (details) => isLocalRequest(details.url) || isBlockedRequest(details.url) ? { cancel: true } : {},
+            filterYoutube,
+            { urls: ['*://*.youtube.com/*', '*://*.youtube-nocookie.com/*'], types: ['main_frame', 'sub_frame', 'xmlhttprequest'] },
+            ['blocking']
+          );
+
+          // ---- Free threat feeds (URLhaus malware hosts, Phishing.Database), bundled at build time ----
+          // threat_hosts.txt is sorted, one host per line. It is searched in place so it costs little memory.
+          let threatBytes = null;
+          let threatStarts = null;
+          fetch(browser.runtime.getURL('threat_hosts.txt'))
+            .then((r) => r.arrayBuffer())
+            .then((buf) => {
+              const bytes = new Uint8Array(buf);
+              let lines = 0;
+              for (let i = 0; i < bytes.length; i++) if (bytes[i] === 10) lines++;
+              const starts = new Uint32Array(lines + 1);
+              let k = 1;
+              for (let i = 0; i < bytes.length; i++) if (bytes[i] === 10) starts[k++] = i + 1;
+              threatBytes = bytes;
+              threatStarts = starts;
+            })
+            .catch(() => { /* feed missing: the other protections still apply */ });
+
+          function threatCompare(line, q) {
+            let p = threatStarts[line];
+            const end = threatStarts[line + 1] - 1;
+            let i = 0;
+            while (p < end && i < q.length) {
+              const d = threatBytes[p] - q[i];
+              if (d !== 0) return d;
+              p++;
+              i++;
+            }
+            return (end - p) - (q.length - i);
+          }
+
+          function threatContains(host) {
+            const lines = threatStarts.length - 1;
+            if (lines <= 0 || !host) return false;
+            const q = new TextEncoder().encode(host);
+            let lo = 0;
+            let hi = lines - 1;
+            while (lo <= hi) {
+              const mid = (lo + hi) >>> 1;
+              const c = threatCompare(mid, q);
+              if (c === 0) return true;
+              if (c < 0) lo = mid + 1; else hi = mid - 1;
+            }
+            return false;
+          }
+
+          function isThreatHost(rawUrl) {
+            if (!threatBytes) return false;
+            try {
+              const host = new URL(rawUrl).hostname.toLowerCase().replace(/\.$/, '');
+              const labels = host.split('.');
+              for (let k = 0; k < labels.length - 1; k++) {
+                if (threatContains(labels.slice(k).join('.'))) return true;
+              }
+            } catch (_) { /* ignore */ }
+            return false;
+          }
+
+          browser.webRequest.onBeforeRequest.addListener(
+            (details) => isLocalRequest(details.url) || isBlockedRequest(details.url) || isThreatHost(details.url) || isAdUrl(details) ? { cancel: true } : {},
             { urls: ['<all_urls>'] },
             ['blocking']
           );
@@ -2403,6 +2652,97 @@ jobs:
           }
           GHOSTLEAF_EOF
 
+          mkdir -p "$(dirname android/app/src/main/kotlin/com/ghostleaf/ghostleaf/ThreatFeed.kt)"
+          cat > android/app/src/main/kotlin/com/ghostleaf/ghostleaf/ThreatFeed.kt <<'GHOSTLEAF_EOF'
+          package com.ghostleaf.ghostleaf
+
+          import android.content.Context
+          import java.net.IDN
+
+          /**
+           * Read-only index over the bundled threat host list: sorted, one lowercase ASCII host per line, each ending in a newline.
+           * Lookups are binary searches over the raw bytes, so even a few hundred thousand hosts cost about the file size in memory.
+           */
+          internal class SortedHostIndex(private val bytes: ByteArray) {
+              private val starts: IntArray
+
+              init {
+                  val newline = '\n'.code.toByte()
+                  var lines = 0
+                  for (b in bytes) if (b == newline) lines++
+                  val s = IntArray(lines + 1)
+                  var k = 1
+                  for (i in bytes.indices) if (bytes[i] == newline) s[k++] = i + 1
+                  starts = s
+              }
+
+              val size: Int get() = starts.size - 1
+
+              private fun compare(line: Int, q: ByteArray): Int {
+                  var p = starts[line]
+                  val end = starts[line + 1] - 1
+                  var i = 0
+                  while (p < end && i < q.size) {
+                      val d = bytes[p].toInt() - q[i].toInt()
+                      if (d != 0) return d
+                      p++
+                      i++
+                  }
+                  return (end - p) - (q.size - i)
+              }
+
+              fun contains(host: String): Boolean {
+                  if (size == 0 || host.isEmpty()) return false
+                  val q = host.toByteArray(Charsets.US_ASCII)
+                  var lo = 0
+                  var hi = size - 1
+                  while (lo <= hi) {
+                      val mid = (lo + hi) ushr 1
+                      val c = compare(mid, q)
+                      if (c == 0) return true
+                      if (c < 0) lo = mid + 1 else hi = mid - 1
+                  }
+                  return false
+              }
+
+              /** True when the host, or any parent domain of it, is listed. */
+              fun matches(rawHost: String): Boolean {
+                  var host = rawHost.lowercase().trimEnd('.')
+                  if (host.isEmpty()) return false
+                  host = try { IDN.toASCII(host, IDN.USE_STD3_ASCII_RULES) } catch (_: Exception) { host }
+                  val labels = host.split('.')
+                  for (k in 0 until labels.size - 1) {
+                      if (contains(labels.subList(k, labels.size).joinToString("."))) return true
+                  }
+                  return false
+              }
+          }
+
+          /** Loads the list that the build step bundles into the app. If it is missing, other protections still apply. */
+          internal object ThreatFeed {
+              @Volatile private var index: SortedHostIndex? = null
+              @Volatile private var attempted = false
+
+              @Synchronized
+              fun preload(ctx: Context): SortedHostIndex? {
+                  index?.let { return it }
+                  if (attempted) return null
+                  attempted = true
+                  return try {
+                      val data = ctx.applicationContext.assets.open("ghostleaf/threat_hosts.txt").use { it.readBytes() }
+                      SortedHostIndex(data).also { index = it }
+                  } catch (_: Exception) {
+                      null
+                  }
+              }
+
+              fun matches(ctx: Context, host: String): Boolean {
+                  val idx = index ?: preload(ctx) ?: return false
+                  return idx.matches(host)
+              }
+          }
+          GHOSTLEAF_EOF
+
           mkdir -p "$(dirname android/app/src/main/kotlin/com/ghostleaf/ghostleaf/Tabs.kt)"
           cat > android/app/src/main/kotlin/com/ghostleaf/ghostleaf/Tabs.kt <<'GHOSTLEAF_EOF'
           package com.ghostleaf.ghostleaf
@@ -2466,6 +2806,7 @@ jobs:
               fun startRuntime() {
                   val rt = GeckoHost.get(ctx)
                   if (extension != null) return
+                  Thread { ThreatFeed.preload(ctx) }.apply { isDaemon = true }.start()
                   rt.webExtensionController.ensureBuiltIn("resource://android/assets/ghostleaf/", "ghostleaf@ghostleaf.app").accept(
                       { e ->
                           if (e != null) {
@@ -2693,6 +3034,10 @@ jobs:
                           if (ok && phishingReasons.isNotEmpty()) {
                               ok = false
                               blockReason = "Potential phishing site blocked: " + phishingReasons.joinToString(" ")
+                          }
+                          if (ok && !approvedOnce && targetHost.isNotEmpty() && ThreatFeed.matches(ctx, targetHost)) {
+                              ok = false
+                              blockReason = "Potential phishing site blocked: this address is on public phishing or malware threat lists. Only continue if you are sure it is safe."
                           }
                           val domainLock = GeckoHost.flag(ctx, "domainLockEnabled", true)
                           val sameSite = sourceHost.isNotEmpty() && targetHost.isNotEmpty() &&
@@ -4068,6 +4413,134 @@ jobs:
                 reasons.add('Unusually deep subdomain nesting.');
               }
               return ThreatVerdict(score, reasons);
+            }
+          }
+          GHOSTLEAF_EOF
+
+          mkdir -p "$(dirname lib/security/scoring.dart)"
+          cat > lib/security/scoring.dart <<'GHOSTLEAF_EOF'
+          /// Offline scoring for the site report and the Privacy centre. Pure Dart: no network, no storage.
+          /// Nothing here is a guarantee. It summarises what the app can see on this device.
+          String gradeForScore(int score) {
+            if (score >= 90) return 'A+';
+            if (score >= 80) return 'A';
+            if (score >= 65) return 'B';
+            if (score >= 50) return 'C';
+            return 'D';
+          }
+
+          /// One line of a score breakdown. [points] is negative for a deduction and positive for points earned.
+          class ScoreFactor {
+            const ScoreFactor(this.label, this.points, this.detail);
+            final String label;
+            final int points;
+            final String detail;
+          }
+
+          class SiteScore {
+            const SiteScore({
+              required this.score,
+              required this.grade,
+              required this.factors,
+              required this.tips,
+              required this.trackerHosts,
+            });
+            final int score;
+            final String grade;
+            final List<ScoreFactor> factors;
+            final List<String> tips;
+            final List<String> trackerHosts;
+          }
+
+          class SiteScoring {
+            static int _cap(int v, int max) => v < max ? v : max;
+
+            static SiteScore evaluate({
+              required bool https,
+              required int thirdParties,
+              required Iterable<String> trackerHosts,
+              required int cookies,
+              required bool suspicious,
+            }) {
+              final trackers = trackerHosts.toSet().toList()..sort();
+              final factors = <ScoreFactor>[];
+              final tips = <String>[];
+              var score = 100;
+
+              void deduct(String label, int points, String detail) {
+                if (points <= 0) return;
+                score -= points;
+                factors.add(ScoreFactor(label, -points, detail));
+              }
+
+              deduct('Outside services contacted', _cap(thirdParties * 4, 40), '$thirdParties other sites loaded content');
+              deduct('Known trackers', _cap(trackers.length * 15, 45), '${trackers.length} known tracker hosts got through');
+              deduct('Cookies', _cap(cookies, 10), '$cookies cookies visible to the page');
+              if (!https) deduct('Not HTTPS', 50, 'The connection is not encrypted');
+              if (suspicious) deduct('Looks like a lookalike site', 30, 'The address matches phishing patterns');
+
+              if (!https) tips.add('This page is not HTTPS. Do not enter passwords or card details.');
+              if (suspicious) tips.add('Check the address carefully before signing in. It resembles a well-known brand.');
+              if (trackers.isNotEmpty) tips.add('Trackers got through here. Use a separate identity for this site, or reader view.');
+              if (thirdParties >= 10) tips.add('This page loads from many outside sites. Reader view loads far fewer.');
+              if (cookies >= 5) tips.add('Many cookies are set. Use a temporary identity, or wipe the identity when done.');
+              if (tips.isEmpty) tips.add('No problems found on this page.');
+
+              score = score < 0 ? 0 : score;
+              return SiteScore(score: score, grade: gradeForScore(score), factors: factors, tips: tips, trackerHosts: trackers);
+            }
+          }
+
+          class PrivacyScore {
+            const PrivacyScore({required this.score, required this.grade, required this.factors, required this.recommendations});
+            final int score;
+            final String grade;
+            final List<ScoreFactor> factors;
+            final List<String> recommendations;
+          }
+
+          class PrivacyScoring {
+            /// Always-on protections (HTTPS-only, strict tracking protection, per-identity isolation, no telemetry).
+            static const int baseline = 40;
+
+            static PrivacyScore evaluate({
+              required bool blockWebRtc,
+              required bool fingerprintProtection,
+              required bool secureDns,
+              required bool privateDns,
+              required bool maximumSecurity,
+              required bool cosmeticCleanup,
+              required bool identityLocked,
+              required bool appLock,
+              required bool integrityClean,
+              required bool signatureChecked,
+            }) {
+              final factors = <ScoreFactor>[const ScoreFactor('Core protections', baseline, 'HTTPS-only, strict tracking protection, isolated identities, no telemetry')];
+              final recs = <String>[];
+              var score = baseline;
+
+              void check(bool on, String label, int points, String onDetail, String recommendation) {
+                if (on) {
+                  score += points;
+                  factors.add(ScoreFactor(label, points, onDetail));
+                } else {
+                  recs.add(recommendation);
+                }
+              }
+
+              check(blockWebRtc, 'WebRTC blocked', 8, 'Stops real-IP leaks', 'Turn on Block WebRTC to stop your real IP leaking.');
+              check(fingerprintProtection, 'Fingerprint protection', 10, 'Sites see a uniform device', 'Turn on fingerprint protection.');
+              check(secureDns, 'Secure DNS (DoH)', 8, 'DNS lookups are encrypted', 'Turn on DNS-over-HTTPS in settings.');
+              check(privateDns, 'Android Private DNS', 4, 'System DNS is encrypted', 'Enable Private DNS in Android network settings.');
+              check(maximumSecurity, 'Maximum security mode', 5, 'JIT, WebAssembly and WebGL are off', 'Maximum security mode is off. Turn it on if you can accept slower, simpler sites.');
+              check(cosmeticCleanup, 'Ad and banner hiding', 3, 'Ad slots and consent pop-ups hidden', 'Turn on Hide cookie banners and ad slots.');
+              check(identityLocked, 'Identity lock', 8, 'This identity needs a PIN or biometric', 'Add a PIN or biometric lock to this identity.');
+              check(appLock, 'App lock', 6, 'The app locks itself', 'Turn on app lock.');
+              check(integrityClean, 'App integrity', 6, 'No tampering signs found', 'App integrity issues were found. See the details below and reinstall from a trusted source.');
+              check(signatureChecked, 'Release signature check', 2, 'Signature matches your release', 'Set RELEASE_CERT_SHA256 so tampering can be detected.');
+
+              score = score > 100 ? 100 : score;
+              return PrivacyScore(score: score, grade: gradeForScore(score), factors: factors, recommendations: recs);
             }
           }
           GHOSTLEAF_EOF
@@ -5979,6 +6452,7 @@ jobs:
           import 'package:flutter/material.dart';
           import 'package:flutter/services.dart';
 
+          import '../security/scoring.dart';
           import '../security/security_shield.dart';
           import '../security/threat_heuristics.dart';
           import '../services/download_manager.dart';
@@ -6283,24 +6757,27 @@ jobs:
               }
               final base = SecurityShield.baseDomain(host);
               final third = hosts.where((h) => h.isNotEmpty && SecurityShield.baseDomain(h) != base).toSet();
-              final trackers = third.where(SecurityShield.isTrackerOrAdHost).length;
+              final trackerHosts = third.where(SecurityShield.isTrackerOrAdHost).toList();
               final verdict = ThreatHeuristics.assess(host);
-              var score = 100;
-              score -= math.min(40, third.length * 4);
-              score -= math.min(45, trackers * 15);
-              score -= math.min(10, cookies);
-              if (!tab.url.startsWith('https://')) score -= 50;
-              if (verdict.suspicious) score -= 30;
-              score = math.max(0, score);
+              final scored = SiteScoring.evaluate(
+                https: tab.url.startsWith('https://'),
+                thirdParties: third.length,
+                trackerHosts: trackerHosts,
+                cookies: cookies,
+                suspicious: verdict.suspicious,
+              );
               final report = SiteReport(
                 host: host,
-                score: score,
-                grade: SiteReport.gradeFor(score),
+                score: scored.score,
+                grade: scored.grade,
                 thirdParties: third.length,
-                trackerHits: trackers,
+                trackerHits: scored.trackerHosts.length,
                 blockedByEngine: tab.blocked,
                 cookies: cookies,
                 notes: verdict.reasons,
+                factors: scored.factors,
+                tips: scored.tips,
+                trackerHosts: scored.trackerHosts,
               );
               if (!mounted) return;
               await showModalBottomSheet<void>(context: context, builder: (_) => SiteReportSheet(report: report));
@@ -7358,6 +7835,7 @@ jobs:
 
           import 'package:flutter/material.dart';
 
+          import '../security/scoring.dart';
           import '../security/security_shield.dart';
           import '../services/download_manager.dart';
           import '../services/download_utils.dart';
@@ -7858,7 +8336,7 @@ jobs:
                     ),
                     SwitchListTile(
                       title: const Text('Hide cookie banners and ad slots'),
-                      subtitle: const Text('Page style rules for well-known consent pop-ups and ad containers'),
+                      subtitle: const Text('Hides consent pop-ups and ad containers. YouTube ad blocking is always on.'),
                       value: s.cosmeticCleanup,
                       onChanged: s.setCosmeticCleanup,
                     ),
@@ -7975,6 +8453,18 @@ jobs:
               final s = widget.settings;
               final i = widget.integrity;
               final dnsGood = _dns == 'hostname' || _dns == 'opportunistic';
+              final privacy = PrivacyScoring.evaluate(
+                blockWebRtc: s.blockWebRtc,
+                fingerprintProtection: s.fingerprintProtection,
+                secureDns: s.dohMode != 0,
+                privateDns: dnsGood,
+                maximumSecurity: s.maximumSecurity,
+                cosmeticCleanup: s.cosmeticCleanup,
+                identityLocked: widget.identity?.hasLock ?? false,
+                appLock: s.appLock,
+                integrityClean: i.clean,
+                signatureChecked: i.certOk != null,
+              );
               return Scaffold(
                 appBar: AppBar(backgroundColor: kBar, title: const Text('Privacy centre')),
                 body: ListenableBuilder(
@@ -7985,6 +8475,14 @@ jobs:
                       child: Text('${widget.identity?.name ?? 'No identity'} — counters for this session only. Nothing here is saved or sent anywhere.',
                           style: const TextStyle(color: Colors.white70)),
                     ),
+                    ListTile(
+                      title: const Text('Privacy score'),
+                      subtitle: const Text('Computed on this device from your current settings'),
+                      trailing: Text('${privacy.grade}  ${privacy.score}/100', style: const TextStyle(color: Color(0xFF34D399), fontWeight: FontWeight.bold, fontSize: 18)),
+                    ),
+                    for (final r in privacy.recommendations)
+                      Padding(padding: const EdgeInsets.fromLTRB(16, 0, 16, 6), child: Text('• $r', style: const TextStyle(color: Colors.orange, fontSize: 12))),
+                    const Divider(),
                     _stat('Trackers and unsafe navigations blocked', widget.stats.blockedNavigations),
                     _stat('Tracking links cleaned', widget.stats.linksCleaned),
                     _stat('Downloads sealed in vault', widget.stats.downloadsSecured),
@@ -8028,6 +8526,9 @@ jobs:
             final int blockedByEngine;
             final int cookies;
             final List<String> notes;
+            final List<ScoreFactor> factors;
+            final List<String> tips;
+            final List<String> trackerHosts;
             const SiteReport({
               required this.host,
               required this.score,
@@ -8037,14 +8538,13 @@ jobs:
               required this.blockedByEngine,
               required this.cookies,
               required this.notes,
+              this.factors = const <ScoreFactor>[],
+              this.tips = const <String>[],
+              this.trackerHosts = const <String>[],
             });
 
             static String gradeFor(int score) {
-              if (score >= 90) return 'A+';
-              if (score >= 80) return 'A';
-              if (score >= 65) return 'B';
-              if (score >= 50) return 'C';
-              return 'D';
+              return gradeForScore(score);
             }
           }
 
@@ -8055,7 +8555,7 @@ jobs:
             @override
             Widget build(BuildContext context) {
               final r = report;
-              return Padding(
+              return SingleChildScrollView(
                 padding: const EdgeInsets.all(20),
                 child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
                   Row(children: [
@@ -8077,6 +8577,22 @@ jobs:
                   Text('Blocked by the engine on this page: ${r.blockedByEngine}'),
                   const Text('HTTPS: enforced'),
                   for (final n in r.notes) Padding(padding: const EdgeInsets.only(top: 6), child: Text('⚠ $n', style: const TextStyle(color: Colors.orange))),
+                  if (r.factors.isNotEmpty) ...[
+                    const SizedBox(height: 12),
+                    const Text('Why this score', style: TextStyle(fontWeight: FontWeight.w600)),
+                    for (final f in r.factors) Text('${f.points}  ${f.label}: ${f.detail}', style: const TextStyle(color: Colors.white70, fontSize: 12)),
+                  ],
+                  if (r.trackerHosts.isNotEmpty) ...[
+                    const SizedBox(height: 12),
+                    const Text('Tracker scorecard', style: TextStyle(fontWeight: FontWeight.w600)),
+                    for (final h in r.trackerHosts.take(8)) Text('• $h', style: const TextStyle(color: Colors.orange, fontSize: 12)),
+                    if (r.trackerHosts.length > 8) Text('+${r.trackerHosts.length - 8} more', style: const TextStyle(color: Colors.white54, fontSize: 12)),
+                  ],
+                  if (r.tips.isNotEmpty) ...[
+                    const SizedBox(height: 12),
+                    const Text('Recommendations', style: TextStyle(fontWeight: FontWeight.w600)),
+                    for (final t in r.tips) Text('• $t', style: const TextStyle(color: Colors.white70, fontSize: 12)),
+                  ],
                   const SizedBox(height: 8),
                   const Text('Computed on-device from what this page loaded.', style: TextStyle(fontSize: 11, color: Colors.white38)),
                 ]),
@@ -8479,6 +8995,84 @@ jobs:
             uses-material-design: true
           GHOSTLEAF_EOF
 
+          mkdir -p "$(dirname test/scoring_test.dart)"
+          cat > test/scoring_test.dart <<'GHOSTLEAF_EOF'
+          import 'package:flutter_test/flutter_test.dart';
+          import 'package:ghostleaf/security/scoring.dart';
+
+          void main() {
+            group('SiteScoring', () {
+              test('a clean HTTPS page scores 100 with a friendly tip', () {
+                final s = SiteScoring.evaluate(https: true, thirdParties: 0, trackerHosts: const <String>[], cookies: 0, suspicious: false);
+                expect(s.score, 100);
+                expect(s.grade, 'A+');
+                expect(s.factors, isEmpty);
+                expect(s.tips.single, 'No problems found on this page.');
+              });
+
+              test('deductions are capped and the score never goes below zero', () {
+                final s = SiteScoring.evaluate(
+                  https: false,
+                  thirdParties: 50,
+                  trackerHosts: List<String>.generate(10, (i) => 't$i.example'),
+                  cookies: 99,
+                  suspicious: true,
+                );
+                expect(s.score, 0);
+                expect(s.grade, 'D');
+                expect(s.factors.length, 5);
+              });
+
+              test('duplicate tracker hosts count once and are sorted', () {
+                final s = SiteScoring.evaluate(https: true, thirdParties: 2, trackerHosts: const ['b.com', 'a.com', 'b.com'], cookies: 0, suspicious: false);
+                expect(s.trackerHosts, ['a.com', 'b.com']);
+                expect(s.score, 100 - 8 - 30);
+              });
+
+              test('non-HTTPS adds a warning tip', () {
+                final s = SiteScoring.evaluate(https: false, thirdParties: 0, trackerHosts: const <String>[], cookies: 0, suspicious: false);
+                expect(s.tips.first, contains('not HTTPS'));
+              });
+            });
+
+            group('PrivacyScoring', () {
+              PrivacyScore run({bool on = true}) => PrivacyScoring.evaluate(
+                    blockWebRtc: on,
+                    fingerprintProtection: on,
+                    secureDns: on,
+                    privateDns: on,
+                    maximumSecurity: on,
+                    cosmeticCleanup: on,
+                    identityLocked: on,
+                    appLock: on,
+                    integrityClean: on,
+                    signatureChecked: on,
+                  );
+
+              test('everything on is 100 with no recommendations', () {
+                final p = run();
+                expect(p.score, 100);
+                expect(p.recommendations, isEmpty);
+              });
+
+              test('everything off keeps the always-on baseline and lists ten recommendations', () {
+                final p = run(on: false);
+                expect(p.score, PrivacyScoring.baseline);
+                expect(p.recommendations.length, 10);
+                expect(p.grade, 'D');
+              });
+            });
+
+            test('grade boundaries', () {
+              expect(gradeForScore(90), 'A+');
+              expect(gradeForScore(89), 'A');
+              expect(gradeForScore(65), 'B');
+              expect(gradeForScore(50), 'C');
+              expect(gradeForScore(49), 'D');
+            });
+          }
+          GHOSTLEAF_EOF
+
           mkdir -p "$(dirname test/identity_test.dart)"
           cat > test/identity_test.dart <<'GHOSTLEAF_EOF'
           import 'package:flutter_test/flutter_test.dart';
@@ -8731,6 +9325,46 @@ jobs:
           GHOSTLEAF_EOF
 
           mkdir -p android/app/src/test/java/com/ghostleaf/ghostleaf
+          mkdir -p "$(dirname android/app/src/test/java/com/ghostleaf/ghostleaf/ThreatFeedTest.kt)"
+          cat > android/app/src/test/java/com/ghostleaf/ghostleaf/ThreatFeedTest.kt <<'GHOSTLEAF_EOF'
+          package com.ghostleaf.ghostleaf
+
+          import org.junit.Assert.assertEquals
+          import org.junit.Assert.assertFalse
+          import org.junit.Assert.assertTrue
+          import org.junit.Test
+
+          class ThreatFeedTest {
+              private val list = "bad.example\nevil.net\nphish.co.uk\nzzz.org\n"
+              private val index = SortedHostIndex(list.toByteArray(Charsets.US_ASCII))
+
+              @Test fun findsExactAndSubdomainMatches() {
+                  assertEquals(4, index.size)
+                  assertTrue(index.matches("bad.example"))
+                  assertTrue(index.matches("login.bad.example"))
+                  assertTrue(index.matches("A.B.EVIL.NET."))
+                  assertTrue(index.matches("zzz.org"))
+                  assertTrue(index.matches("phish.co.uk"))
+              }
+
+              @Test fun doesNotMatchNeighboursOrParents() {
+                  assertFalse(index.matches("example"))
+                  assertFalse(index.matches("notbad.example"))
+                  assertFalse(index.matches("bad.example.com"))
+                  assertFalse(index.matches("evil.network"))
+                  assertFalse(index.matches("co.uk"))
+                  assertFalse(index.matches("aaa.org"))
+                  assertFalse(index.matches(""))
+              }
+
+              @Test fun emptyListMatchesNothing() {
+                  val empty = SortedHostIndex(ByteArray(0))
+                  assertEquals(0, empty.size)
+                  assertFalse(empty.matches("bad.example"))
+              }
+          }
+          GHOSTLEAF_EOF
+
           cat > android/app/src/test/java/com/ghostleaf/ghostleaf/NetworkAddressPolicyTest.kt <<'GHOSTLEAF_EOF'
           package com.ghostleaf.ghostleaf
 
@@ -8811,6 +9445,106 @@ jobs:
           PYRULES
 
       - run: flutter pub get
+      - name: Fetch free threat feeds (phishing and malware hosts)
+        run: |
+          python3 - <<'PYFEEDS'
+          import re
+          import sys
+          import time
+          import urllib.request
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          OUT = Path('android/app/src/main/assets/ghostleaf')
+          SOURCES = [
+              ('URLhaus malware hosts (abuse.ch, CC0)', 'https://urlhaus.abuse.ch/downloads/hostfile/', 100),
+              ('Phishing.Database active domains (MIT)', 'https://raw.githubusercontent.com/mitchellkrogza/Phishing.Database/master/phishing-domains-ACTIVE.txt', 1000),
+          ]
+          MAX_HOSTS = 700000
+          HOST = re.compile(r'(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9-]{2,63}')
+          # Shared platforms: never block the whole platform, only the specific subdomain a feed lists.
+          SHARED = {
+              'google.com', 'googleapis.com', 'gstatic.com', 'googleusercontent.com', 'storage.googleapis.com', 'docs.google.com',
+              'drive.google.com', 'sites.google.com', 'forms.gle', 'github.com', 'githubusercontent.com', 'github.io', 'gitlab.com',
+              'gitlab.io', 'amazonaws.com', 's3.amazonaws.com', 'cloudfront.net', 'azurewebsites.net', 'windows.net',
+              'blob.core.windows.net', 'dropbox.com', 'dropboxusercontent.com', 'live.com', 'onedrive.live.com', 'microsoft.com',
+              'office.com', 'sharepoint.com', 'apple.com', 'icloud.com', 'youtube.com', 'youtu.be', 'facebook.com', 'instagram.com',
+              'twitter.com', 'x.com', 'linkedin.com', 'wikipedia.org', 'cloudflare.com', 'cloudflare-ipfs.com', 'ipfs.io',
+              'herokuapp.com', 'vercel.app', 'netlify.app', 'pages.dev', 'workers.dev', 'r2.dev', 'web.app', 'firebaseapp.com',
+              'blogspot.com', 'wordpress.com', 'weebly.com', 'wixsite.com', 'glitch.me', 'repl.co', 'replit.app', 'surge.sh',
+              'pythonanywhere.com', 'notion.site', 'canva.com', 'typeform.com', 'bit.ly', 't.co', 't.me', 'telegram.org',
+              'discord.com', 'discord.gg', 'mega.nz', 'mediafire.com', 'wetransfer.com', 'duckduckgo.com', 'mozilla.org',
+              'mozilla.net', 'firefox.com', 'proton.me',
+          }
+
+
+          def download(url):
+              last = None
+              for attempt in range(3):
+                  try:
+                      req = urllib.request.Request(url, headers={'User-Agent': 'GhostLeaf-build/2.1'})
+                      with urllib.request.urlopen(req, timeout=90) as r:
+                          return r.read().decode('utf-8', 'replace')
+                  except Exception as e:  # network or HTTP failure
+                      last = e
+                      time.sleep(3 * (attempt + 1))
+              raise RuntimeError(str(last))
+
+
+          def parse(text):
+              found = set()
+              for line in text.splitlines():
+                  line = line.split('#', 1)[0].strip().lower()
+                  if not line:
+                      continue
+                  host = line.split()[-1].strip('.')
+                  if len(host) > 253 or not HOST.fullmatch(host) or re.fullmatch(r'[0-9.]+', host):
+                      continue
+                  if host in SHARED:
+                      continue
+                  found.add(host)
+              return found
+
+
+          def main():
+              OUT.mkdir(parents=True, exist_ok=True)
+              hosts = set()
+              notes = []
+              for name, url, minimum in SOURCES:
+                  try:
+                      got = parse(download(url))
+                  except Exception as e:
+                      print('::warning::Threat feed unavailable, skipped: %s (%s)' % (name, e))
+                      notes.append('%s: skipped (download failed)' % name)
+                      continue
+                  if len(got) < minimum:
+                      print('::warning::Threat feed unexpectedly small (%d), skipped: %s' % (len(got), name))
+                      notes.append('%s: skipped (too few entries)' % name)
+                      continue
+                  hosts |= got
+                  notes.append('%s: %d hosts' % (name, len(got)))
+                  print('%s: %d hosts' % (name, len(got)))
+              ordered = sorted(hosts)[:MAX_HOSTS]
+              (OUT / 'threat_hosts.txt').write_text(''.join(h + '\n' for h in ordered), encoding='ascii')
+              stamp = datetime.now(timezone.utc).strftime('%Y-%m-%d')
+              (OUT / 'threat_feeds_notice.txt').write_text(
+                  'Bundled free public threat lists, fetched %s UTC at build time:\n' % stamp + '\n'.join(notes) + '\n'
+                  'Phishing.Database: MIT License, Copyright (c) Mitchell Krog and contributors.\n'
+                  'URLhaus: data by abuse.ch, CC0. Lists can contain mistakes in both directions.\n', encoding='utf-8')
+              print('threat_hosts.txt: %d hosts' % len(ordered))
+
+
+          main()
+          PYFEEDS
+
+      - name: Syntax-check built-in extension scripts
+        run: |
+          set -euo pipefail
+          for f in background.js content.js youtube.js; do
+            node --check "android/app/src/main/assets/ghostleaf/$f"
+          done
+          python3 -c "import json; json.load(open('android/app/src/main/assets/ghostleaf/manifest.json'))"
+
       - name: Scan workflow for invisible bidi controls
         run: |
           python3 - <<'PYSCAN'
