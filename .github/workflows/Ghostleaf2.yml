@@ -675,7 +675,7 @@ jobs:
                               fail(r, e)
                           }
                       }
-                      "setCosmetic" -> Reply.ui(r) { tabs.setCosmetic(c.b("on", true)); null }
+                      "setCosmetic" -> Reply.ui(r) { tabs.updateCosmetic(c.b("on", true)); null }
                       "downloadStart" -> Reply.ui(r) {
                           ids.open(id)
                           downloads.start(id, c.s("token"), (c.argument<Number>("maxBytes") ?: 0L).toLong()); null
@@ -2441,7 +2441,7 @@ jobs:
                   Io.main.postDelayed({ tab.waiting.remove(rid)?.invoke(emptyMap()) }, 5000)
               }
 
-              fun setCosmetic(on: Boolean) {
+              fun updateCosmetic(on: Boolean) {
                   cosmetic = on
                   for (t in tabs.values) t.port?.postMessage(JSONObject().put("cmd", "cfg").put("cosmetic", on))
               }
