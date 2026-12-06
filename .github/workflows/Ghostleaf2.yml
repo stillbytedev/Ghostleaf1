@@ -46,16 +46,26 @@ jobs:
       - uses: subosito/flutter-action@v2.23.0
         with: { flutter-version: '${{ env.FLUTTER_VERSION }}', channel: stable, cache: true }
 
-      - name: Install and verify Android SDK 37 extension level 2
+      - name: Install and verify Android SDK 37
         shell: bash
         run: |
           set -euo pipefail
           SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           test -x "$SDKMANAGER" || { echo '::error::Android sdkmanager is missing'; exit 1; }
-          yes | "$SDKMANAGER" --licenses >/dev/null || true
-          "$SDKMANAGER" "platforms;android-37-ext2" "build-tools;36.0.0" "platform-tools"
-          test -f "$ANDROID_HOME/platforms/android-37-ext2/android.jar" || { echo '::error::Android API 37 extension level 2 platform was not installed'; ls -la "$ANDROID_HOME/platforms"; exit 1; }
-          "$SDKMANAGER" --list_installed | grep -E 'platforms;android-37-ext2|build-tools;36.0.0'
+
+          # Accept licenses without allowing yes's expected SIGPIPE to clutter the log.
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+
+          # API 37 uses the android-37.0 package identifier; it is not an extension package.
+          "$SDKMANAGER" "platforms;android-37.0" "build-tools;37.0.0" "platform-tools"
+
+          test -f "$ANDROID_HOME/platforms/android-37.0/android.jar" || {
+            echo '::error::Android API 37.0 platform was not installed'
+            ls -la "$ANDROID_HOME/platforms"
+            exit 1
+          }
+
+          "$SDKMANAGER" --list_installed | grep -E 'platforms;android-37.0|build-tools;37.0.0'
 
       - name: Generate Android scaffold
         run: |
@@ -593,6 +603,7 @@ jobs:
                       "close" -> Reply.ui(r) { tabs.owned(id, c.s("tabId")); tabs.closeTab(id, c.s("tabId")); null }
                       "select" -> Reply.ui(r) { tabs.select(id, c.s("tabId")); null }
                       "navigate" -> Reply.ui(r) { tabs.navigate(id, c.s("tabId"), c.s("url")); null }
+                      "approveNavigationOnce" -> Reply.ui(r) { tabs.approveNavigationOnce(id, c.s("tabId"), c.s("url")); null }
                       "back" -> Reply.ui(r) { tabs.back(id, c.s("tabId")); null }
                       "forward" -> Reply.ui(r) { tabs.forward(id, c.s("tabId")); null }
                       "reload" -> Reply.ui(r) { tabs.reload(id, c.s("tabId")); null }
@@ -1330,19 +1341,22 @@ jobs:
                   }
               }
 
-              /** Re-issues the storage wipe for temporary contexts whose process died before the wipe happened. */
+              /**
+               * Re-issues storage cleanup for every context whose deletion was requested.
+               * GeckoView's clearDataForSessionContext API returns Unit, not a completion
+               * result. Therefore a successful call only means the request was submitted;
+               * it does NOT prove that disk cleanup has completed. Keep the durable markers
+               * and retry on each runtime start instead of deleting them on a timer.
+               */
               fun finishPendingWipes() {
                   val rt = GeckoHost.get(ctx)
-                  val list = db.pendingWipes()
-                  for (c in list) {
+                  for (contextId in db.pendingWipes()) {
                       try {
-                          rt.storageController.clearDataForSessionContext(c)
+                          rt.storageController.clearDataForSessionContext(contextId)
                       } catch (e: Exception) {
-                          // retried at the next start
+                          // Keep the marker; retry on the next runtime start.
                       }
                   }
-                  // the clear call has no completion callback, so the markers are dropped after a grace period
-                  Io.main.postDelayed({ Io.run { list.forEach { db.removePendingWipe(it) } } }, 20_000)
               }
 
               private fun newContextId(): String {
@@ -1452,13 +1466,19 @@ jobs:
                   destroy(i, "deleted")
               }
 
-              /** Closes sessions, wipes the Gecko storage context, removes the database rows and forgets the data key. */
+              /**
+               * Closes sessions, queues Gecko storage cleanup, removes identity rows and
+               * forgets the in-memory data key. The context marker is retained because
+               * GeckoView exposes no completion callback for clearDataForSessionContext.
+               */
               fun destroy(i: Identity, why: String) {
                   closeSessions(i.id)
+                  // Persist first so a process death cannot lose the cleanup request.
+                  db.addPendingWipe(i.contextId)
                   try {
                       GeckoHost.peek()?.storageController?.clearDataForSessionContext(i.contextId)
                   } catch (e: Exception) {
-                      if (!i.temporary) db.addPendingWipe(i.contextId)
+                      // Durable marker remains queued for retry on the next runtime start.
                   }
                   synchronized(this) {
                       map.remove(i.id)
@@ -1468,7 +1488,6 @@ jobs:
                   if (i.temporary) {
                       keys.forget(i.id)
                   } else {
-                      db.addPendingWipe(i.contextId)
                       db.delete(i.id)
                   }
                   db.logEvent("identity_removed", null, why + (if (i.temporary) " (temporary)" else ""))
@@ -1860,6 +1879,128 @@ jobs:
           import java.io.File
           import java.util.concurrent.Executors
 
+          /**
+           * Native URL safety policy. Keep this in Kotlin so GeckoView navigation is protected
+           * even if Flutter UI checks are bypassed or unavailable.
+           */
+          internal object GhostleafNetworkPolicy {
+              private val brands = setOf(
+                  "paypal", "google", "facebook", "instagram", "whatsapp", "amazon", "apple", "microsoft",
+                  "netflix", "binance", "coinbase", "metamask", "hdfcbank", "icicibank", "onlinesbi",
+                  "axisbank", "kotak", "paytm", "phonepe", "flipkart", "linkedin", "outlook", "telegram",
+                  "chase", "wellsfargo", "bankofamerica", "citibank", "github", "yahoo", "icloud", "adobe",
+                  "ebay", "spotify", "youtube"
+              )
+              private val riskyTlds = setOf(
+                  "zip", "mov", "xyz", "top", "tk", "ml", "ga", "cf", "gq", "click", "link", "support",
+                  "loan", "download", "stream", "win", "bid", "cam", "icu", "buzz", "monster"
+              )
+              private val lureWords = listOf(
+                  "login", "signin", "verify", "secure", "account", "update", "wallet", "bank", "support",
+                  "billing", "confirm", "recover", "unlock", "refund", "claim", "reward", "kyc"
+              )
+
+              private fun parseLegacyIpv4(host: String): Long? {
+                  if (!host.matches(Regex("(?i)^(?:0x[0-9a-f]+|0[0-7]*|[0-9]+)(?:\\.(?:0x[0-9a-f]+|0[0-7]*|[0-9]+)){0,3}$"))) return null
+                  val parts = host.split(".")
+                  if (parts.size !in 1..4) return null
+                  fun number(part: String): Long? = try {
+                      when {
+                          part.startsWith("0x", true) -> part.substring(2).toLong(16)
+                          part.length > 1 && part.startsWith("0") -> part.substring(1).ifEmpty { "0" }.toLong(8)
+                          else -> part.toLong(10)
+                      }
+                  } catch (_: Exception) { null }
+                  val values = parts.map { number(it) ?: return null }
+                  if (values.dropLast(1).any { it !in 0..255 }) return null
+                  val finalBits = 8 * (5 - parts.size)
+                  val finalMax = (1L shl finalBits) - 1L
+                  if (values.last() !in 0..finalMax) return null
+                  var out = 0L
+                  for (v in values.dropLast(1)) out = (out shl 8) or v
+                  return (out shl finalBits) or values.last()
+              }
+
+              private fun privateV4(ip: Long): Boolean {
+                  val a = ((ip ushr 24) and 255).toInt()
+                  val b = ((ip ushr 16) and 255).toInt()
+                  val c = ((ip ushr 8) and 255).toInt()
+                  return a == 0 || a == 10 || a == 127 || a >= 224 ||
+                      (a == 100 && b in 64..127) || (a == 169 && b == 254) ||
+                      (a == 172 && b in 16..31) || (a == 192 && b == 168) ||
+                      (a == 192 && b == 0 && c == 0) || (a == 192 && b == 0 && c == 2) ||
+                      (a == 198 && b in 18..19) || (a == 198 && b == 51 && c == 100) ||
+                      (a == 203 && b == 0 && c == 113)
+              }
+
+              fun isPrivateHost(rawHost: String): Boolean {
+                  val h = rawHost.lowercase().trim().trim('[', ']').trimEnd('.')
+                  if (h.isEmpty() || h == "localhost" || h.endsWith(".localhost") || h.endsWith(".local") ||
+                      h.endsWith(".internal") || h.endsWith(".lan") || h.endsWith(".home.arpa") ||
+                      h.endsWith(".intranet")) return true
+
+                  if (!h.contains(':')) {
+                      val numeric = parseLegacyIpv4(h)
+                      if (numeric != null) return privateV4(numeric)
+                      if (h.matches(Regex("^[0-9.]+$")) || h.startsWith("0x")) return true
+                      return false
+                  }
+
+                  val bytes = try { java.net.InetAddress.getByName(h).address } catch (_: Exception) { return true }
+                  if (bytes.size != 16) return true
+                  val ip = try { java.net.InetAddress.getByAddress(bytes) } catch (_: Exception) { return true }
+                  if (ip.isAnyLocalAddress || ip.isLoopbackAddress || ip.isLinkLocalAddress ||
+                      ip.isSiteLocalAddress || ip.isMulticastAddress) return true
+
+                  // IPv4-mapped IPv6 (::ffff:a.b.c.d).
+                  if (bytes.take(10).all { it == 0.toByte() } && bytes[10] == 0xff.toByte() && bytes[11] == 0xff.toByte()) {
+                      val v4 = bytes.takeLast(4).fold(0L) { acc, byte -> (acc shl 8) or (byte.toInt() and 255).toLong() }
+                      return privateV4(v4)
+                  }
+                  // Well-known NAT64 (64:ff9b::/96) and local-use NAT64 (64:ff9b:1::/48).
+                  val nat64WellKnown = bytes[0] == 0x00.toByte() && bytes[1] == 0x64.toByte() &&
+                      bytes[2] == 0xff.toByte() && bytes[3] == 0x9b.toByte()
+                  val nat64Local = bytes[0] == 0x00.toByte() && bytes[1] == 0x64.toByte() &&
+                      bytes[2] == 0xff.toByte() && bytes[3] == 0x9b.toByte() && bytes[4] == 0x00.toByte() &&
+                      bytes[5] == 0x01.toByte()
+                  if (nat64WellKnown || nat64Local) {
+                      val v4 = bytes.takeLast(4).fold(0L) { acc, byte -> (acc shl 8) or (byte.toInt() and 255).toLong() }
+                      return privateV4(v4) || nat64Local
+                  }
+                  val first = bytes[0].toInt() and 255
+                  return (first and 0xfe) == 0xfc || first == 0xff
+              }
+
+              fun phishingReasons(rawHost: String): List<String> {
+                  val host = try { java.net.IDN.toASCII(rawHost.lowercase(), java.net.IDN.USE_STD3_ASCII_RULES) }
+                      catch (_: Exception) { rawHost.lowercase() }
+                  val labels = host.split('.').filter { it.isNotBlank() }
+                  if (labels.isEmpty()) return emptyList()
+                  val baseLabel = labels[(labels.size - 2).coerceAtLeast(0)]
+                  val tld = labels.last()
+                  val reasons = mutableListOf<String>()
+                  if (labels.any { it.startsWith("xn--") }) reasons.add("The address contains an internationalised domain label that may imitate another site.")
+                  fun normalizeLookalike(value: String) = value.replace("0", "o").replace("1", "l")
+                      .replace("3", "e").replace("5", "s").replace("rn", "m").replace("vv", "w")
+                  val normalized = normalizeLookalike(baseLabel.replace("-", ""))
+                  val exactBrand = brands.firstOrNull { it == baseLabel }
+                  if (exactBrand != null && tld in riskyTlds) {
+                      reasons.add("The domain uses a well-known brand name with an unusual top-level domain.")
+                  } else {
+                      val lookalike = brands.firstOrNull { brand ->
+                          (normalized == brand && baseLabel != brand && baseLabel.length >= 5) ||
+                              baseLabel.split("-").any { token -> token != brand && normalizeLookalike(token) == brand }
+                      }
+                      if (lookalike != null) reasons.add("The domain spelling resembles the known brand $lookalike.")
+                      val likelyOfficialBrandDomain = brands.any { baseLabel == it } && tld in setOf("com", "in", "org", "net")
+                      if (!likelyOfficialBrandDomain && brands.any { host.contains(it) } && lureWords.any { host.contains(it) }) {
+                          reasons.add("The address combines a brand name with account or verification wording.")
+                      }
+                  }
+                  return reasons.distinct()
+              }
+          }
+
           // FlutterFragmentActivity (not FlutterActivity): required by the native BiometricPrompt.
           class MainActivity : FlutterFragmentActivity() {
               private val worker = Executors.newSingleThreadExecutor()
@@ -2084,6 +2225,8 @@ jobs:
               var lastUsed = System.currentTimeMillis()
               var port: WebExtension.Port? = null
               var dirty = false
+              /** One exact URL approved by the user after the phishing interstitial; consumed once. */
+              var approvedOnceUrl: String? = null
               val waiting = HashMap<String, (Map<String, Any?>) -> Unit>()
           }
 
@@ -2198,7 +2341,6 @@ jobs:
 
               // ------------------------------------------------------------------ validation
 
-              private val privateRe = Regex("^(127\\.|10\\.|192\\.168\\.|169\\.254\\.|0\\.|172\\.(1[6-9]|2\\d|3[01])\\.|100\\.(6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\.|192\\.0\\.0\\.|198\\.(18|19)\\.)")
               private val multiLabelSuffixes = setOf(
                   "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au", "co.nz", "co.in", "net.in",
                   "org.in", "gov.in", "ac.in", "co.jp", "co.kr", "co.za", "com.br", "com.cn", "com.mx", "com.tr",
@@ -2221,33 +2363,7 @@ jobs:
 
               private fun isFinancialHost(host: String): Boolean = financialDomains.contains(registrableDomain(host))
 
-              fun isPrivateHost(host: String): Boolean {
-                  val h = host.lowercase().trim('[', ']').trimEnd('.')
-                  if (h.isEmpty() || h == "localhost" || h.endsWith(".localhost") || h.endsWith(".local") ||
-                      h.endsWith(".internal") || h.endsWith(".lan") || h.endsWith(".home.arpa") ||
-                      h.endsWith(".intranet") || privateRe.containsMatchIn(h)) return true
-                  if (h.contains(':')) {
-                      val ip = try { java.net.InetAddress.getByName(h) } catch (_: Exception) { return true }
-                      val b = ip.address
-                      if (ip.isAnyLocalAddress || ip.isLoopbackAddress || ip.isLinkLocalAddress || ip.isSiteLocalAddress || ip.isMulticastAddress) return true
-                      if (b.size == 16 && b.take(10).all { it == 0.toByte() } && b[10] == 0xff.toByte() && b[11] == 0xff.toByte()) {
-                          val v4 = b.takeLast(4).map { it.toInt() and 255 }
-                          return v4[0] == 0 || v4[0] == 10 || v4[0] == 127 || v4[0] >= 224 ||
-                              (v4[0] == 169 && v4[1] == 254) || (v4[0] == 172 && v4[1] in 16..31) ||
-                              (v4[0] == 192 && v4[1] == 168) || (v4[0] == 100 && v4[1] in 64..127)
-                      }
-                      return (b[0].toInt() and 0xfe) == 0xfc || (b[0].toInt() and 255) == 0xff
-                  }
-                  if (h.matches(Regex("^[0-9.]+$"))) {
-                      val ip = try { java.net.InetAddress.getByName(h) } catch (_: Exception) { return true }
-                      val b = ip.address.map { it.toInt() and 255 }
-                      if (b.size == 4) return b[0] == 0 || b[0] == 10 || b[0] == 127 || b[0] >= 224 ||
-                          (b[0] == 100 && b[1] in 64..127) || (b[0] == 169 && b[1] == 254) ||
-                          (b[0] == 172 && b[1] in 16..31) || (b[0] == 192 && b[1] == 168) ||
-                          (b[0] == 192 && b[1] == 0 && b[2] == 0) || (b[0] == 198 && b[1] in 18..19)
-                  }
-                  return false
-              }
+              fun isPrivateHost(host: String): Boolean = GhostleafNetworkPolicy.isPrivateHost(host)
 
               private fun safeUrl(u: String): String {
                   val s = u.trim()
@@ -2256,6 +2372,7 @@ jobs:
                   val scheme = p?.scheme?.lowercase()
                   if (p == null || (scheme != "https" && scheme != "http")) throw NativeError("BLOCKED_SCHEME", "Only web addresses can be opened")
                   val host = p.host ?: throw NativeError("BAD_URL", "Invalid address")
+                  if (!p.userInfo.isNullOrEmpty()) throw NativeError("URL_CREDENTIALS", "Addresses containing embedded usernames or passwords are blocked")
                   if (isPrivateHost(host)) throw NativeError("PRIVATE_HOST", "Local and private network addresses are blocked")
                   return s
               }
@@ -2341,6 +2458,12 @@ jobs:
                           var blockReason = if (scheme == "http") "HTTPS-only mode blocked an insecure HTTP navigation" else "Blocked unsupported navigation scheme"
                           val targetHost = p?.host?.lowercase()?.trimEnd('.') ?: ""
                           val sourceHost = try { Uri.parse(request.triggerUri ?: tab.url).host?.lowercase()?.trimEnd('.') ?: "" } catch (_: Exception) { "" }
+                          val approvedOnce = tab.approvedOnceUrl == request.uri
+                          if (approvedOnce) tab.approvedOnceUrl = null
+                          if (ok && !p?.userInfo.isNullOrEmpty()) {
+                              ok = false
+                              blockReason = "Blocked a URL containing embedded username or password credentials"
+                          }
                           if (ok && targetHost.isNotEmpty() && isPrivateHost(targetHost)) {
                               ok = false
                               blockReason = "Blocked navigation to a local or private network address"
@@ -2354,6 +2477,12 @@ jobs:
                               ok = false
                               blockReason = "Banking-only mode blocked a document from a non-financial origin"
                           }
+                          val phishingReasons = if (ok && !approvedOnce && targetHost.isNotEmpty())
+                              GhostleafNetworkPolicy.phishingReasons(targetHost) else emptyList()
+                          if (ok && phishingReasons.isNotEmpty()) {
+                              ok = false
+                              blockReason = "Potential phishing site blocked: " + phishingReasons.joinToString(" ")
+                          }
                           val domainLock = GeckoHost.flag(ctx, "domainLockEnabled", true)
                           val sameSite = sourceHost.isNotEmpty() && targetHost.isNotEmpty() &&
                               registrableDomain(sourceHost) == registrableDomain(targetHost)
@@ -2366,7 +2495,7 @@ jobs:
                           if (!ok) EventHub.emit("blockedNavigation", mapOf(
                               "identityId" to tab.identityId, "tabId" to tab.id, "scheme" to scheme,
                               "reason" to blockReason, "from" to sourceHost, "to" to targetHost, "url" to request.uri,
-                              "redirect" to (request.isRedirect || (domainLock && automaticCrossSite)),
+                              "redirect" to (request.isRedirect || (domainLock && automaticCrossSite) || blockReason.startsWith("Potential phishing site")),
                           ))
                           return GeckoResult.fromValue(if (ok) AllowOrDeny.ALLOW else AllowOrDeny.DENY)
                       }
@@ -2602,6 +2731,13 @@ jobs:
                   s.loadUri(u)
                   ids.touch(identityId)
                   changed(t)
+              }
+
+              fun approveNavigationOnce(identityId: String, tabId: String, url: String) {
+                  val t = owned(identityId, tabId)
+                  val u = safeUrl(url)
+                  t.approvedOnceUrl = u
+                  navigate(identityId, tabId, u)
               }
 
               fun back(identityId: String, tabId: String) { owned(identityId, tabId).session?.goBack() }
@@ -3122,15 +3258,44 @@ jobs:
                   File(dir, "$id.glv").delete()
               }
 
-              /** Destroys every file and the master key: contents become unrecoverable even if copied off the device. */
+              /**
+               * Destroys the vault key and all vault files. Never report success if either
+               * key invalidation or file removal fails. Key deletion is attempted first so
+               * that successfully deleting the Keystore alias cryptographically invalidates
+               * any ciphertext copies that could not be physically removed.
+               */
               fun wipeAll() {
                   synchronized(lock) {
-                      dir.listFiles()?.forEach { it.delete() }
+                      var keyFailure: Exception? = null
+                      var fileFailure: Exception? = null
+
                       try {
                           val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
                           if (ks.containsAlias(ALIAS)) ks.deleteEntry(ALIAS)
+                          if (ks.containsAlias(ALIAS)) throw IOException("Vault master key still exists after deletion")
                       } catch (e: Exception) {
-                          // best effort
+                          keyFailure = e
+                      }
+
+                      try {
+                          val children = dir.listFiles()
+                          if (children == null && dir.exists()) throw IOException("Cannot enumerate vault directory")
+                          children?.forEach { file ->
+                              if (!file.deleteRecursively() || file.exists()) {
+                                  throw IOException("Could not remove vault item: ${file.name}")
+                              }
+                          }
+                          if (dir.listFiles()?.isNotEmpty() == true) throw IOException("Vault directory is not empty")
+                      } catch (e: Exception) {
+                          fileFailure = e
+                      }
+
+                      if (keyFailure != null || fileFailure != null) {
+                          val cause = keyFailure ?: fileFailure
+                          throw IOException(
+                              "Vault wipe incomplete (key=${keyFailure == null}, files=${fileFailure == null})",
+                              cause,
+                          )
                       }
                   }
               }
@@ -4823,6 +4988,8 @@ jobs:
             static Future<void> selectTab(String identityId, String tabId) => _call(_tabs, 'select', {'identityId': identityId, 'tabId': tabId});
             static Future<void> navigate(String identityId, String tabId, String url) =>
                 _call(_tabs, 'navigate', {'identityId': identityId, 'tabId': tabId, 'url': url});
+            static Future<void> approveNavigationOnce(String identityId, String tabId, String url) =>
+                _call(_tabs, 'approveNavigationOnce', {'identityId': identityId, 'tabId': tabId, 'url': url});
             static Future<void> back(String identityId, String tabId) => _call(_tabs, 'back', {'identityId': identityId, 'tabId': tabId});
             static Future<void> forward(String identityId, String tabId) => _call(_tabs, 'forward', {'identityId': identityId, 'tabId': tabId});
             static Future<void> reload(String identityId, String tabId) => _call(_tabs, 'reload', {'identityId': identityId, 'tabId': tabId});
@@ -5133,7 +5300,9 @@ jobs:
                   break;
                 case 'blockedNavigation':
                   stats.bump(blocked: 1);
-                  if (e['redirect'] == true && (e['reason'] ?? '').toString().contains('Domain Lock') &&
+                  final reason = (e['reason'] ?? '').toString();
+                  final confirmable = reason.contains('Domain Lock') || reason.startsWith('Potential phishing site');
+                  if (e['redirect'] == true && confirmable &&
                       (e['url'] ?? '').toString().startsWith('https://') &&
                       (e['identityId'] ?? '').toString() == activeId && (e['tabId'] ?? '').toString() == selectedTabId) {
                     redirectWarning.value = Map<Object?, Object?>.from(e);
@@ -5715,6 +5884,8 @@ jobs:
               final destination = (warning['url'] ?? '').toString();
               final from = (warning['from'] ?? 'current site').toString();
               final to = (warning['to'] ?? Uri.tryParse(destination)?.host ?? 'unknown site').toString();
+              final reason = (warning['reason'] ?? '').toString();
+              final phishing = reason.startsWith('Potential phishing site');
               if (identityId.isEmpty || tabId.isEmpty || destination.isEmpty || !destination.startsWith('https://')) return;
               final choice = await showDialog<bool>(
                 context: context,
@@ -5722,9 +5893,18 @@ jobs:
                 builder: (ctx) => AlertDialog(
                     backgroundColor: const Color(0xFF111827),
                     icon: const Icon(Icons.shield_outlined, color: Color(0xFFFBBF24), size: 34),
-                    title: const Text('Redirect stopped by Domain Lock', style: TextStyle(color: Colors.white, fontWeight: FontWeight.w700)),
+                    title: Text(phishing ? 'Potential phishing site blocked' : 'Redirect stopped by Domain Lock',
+                        style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w700)),
                     content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-                      const Text('This page tried to move you to a different website automatically.', style: TextStyle(color: Color(0xFFE5E7EB))),
+                      Text(phishing
+                          ? 'GhostLeaf detected warning signs in this website address. The page was stopped before it could load.'
+                          : 'This page tried to move you to a different website automatically.',
+                          style: const TextStyle(color: Color(0xFFE5E7EB))),
+                      if (phishing) ...[
+                        const SizedBox(height: 10),
+                        Text(reason.replaceFirst('Potential phishing site blocked: ', ''),
+                            style: const TextStyle(color: Color(0xFFFBBF24), fontSize: 12)),
+                      ],
                       const SizedBox(height: 14),
                       const Text('FROM', style: TextStyle(color: Color(0xFF9CA3AF), fontSize: 11, fontWeight: FontWeight.bold)),
                       SelectableText(from, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600)),
@@ -5732,17 +5912,24 @@ jobs:
                       const Text('DESTINATION', style: TextStyle(color: Color(0xFFFBBF24), fontSize: 11, fontWeight: FontWeight.bold)),
                       SelectableText(to, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w700)),
                       const SizedBox(height: 12),
-                      const Text('Open once approves only this destination navigation. Domain Lock stays enabled for later redirects.', style: TextStyle(color: Color(0xFFD1D5DB), fontSize: 12)),
+                      Text(phishing
+                          ? 'Proceed once allows only this exact URL one time. GhostLeaf will check later navigations again.'
+                          : 'Open once approves only this destination navigation. Domain Lock stays enabled for later redirects.',
+                          style: const TextStyle(color: Color(0xFFD1D5DB), fontSize: 12)),
                     ]),
                     actions: [
                       TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Stay here', style: TextStyle(color: Color(0xFFE5E7EB)))),
-                      FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Open once')),
+                      FilledButton(onPressed: () => Navigator.pop(ctx, true), child: Text(phishing ? 'Proceed once' : 'Open once')),
                     ],
                   ),
               );
               if (choice == true && mounted && _c.activeId == identityId && _c.selectedTabId == tabId) {
                 try {
-                  await GeckoApi.navigate(identityId, tabId, destination);
+                  if (phishing) {
+                    await GeckoApi.approveNavigationOnce(identityId, tabId, destination);
+                  } else {
+                    await GeckoApi.navigate(identityId, tabId, destination);
+                  }
                   await _c.loadTabs();
                 } on NativeFailure catch (e) {
                   _toast(e.toString());
@@ -6030,7 +6217,7 @@ jobs:
                 } else {
                   await _c.loadTabs();
                 }
-                _toast('Temporary identities destroyed, locks applied');
+                _toast('Temporary identities removed; storage cleanup is queued for retry. Permanent identities locked.');
               } on NativeFailure catch (e) {
                 _toast(e.toString());
               } catch (e) {
@@ -6874,7 +7061,7 @@ jobs:
               return Scaffold(
                 appBar: AppBar(backgroundColor: kBar, title: const Text('Security centre')),
                 body: ListView(children: [
-                  ListTile(leading: const Icon(Icons.bolt, color: Colors.orange), title: const Text('Quick panic'), subtitle: const Text('Temporary identities destroyed, locks applied, permanent data kept'), onTap: _quickPanic),
+                  ListTile(leading: const Icon(Icons.bolt, color: Colors.orange), title: const Text('Quick panic'), subtitle: const Text('Temporary identities removed; storage cleanup is queued for retry. Permanent data is kept.'), onTap: _quickPanic),
                   ListTile(leading: const Icon(Icons.delete_forever, color: Colors.redAccent), title: const Text('Erase everything'), subtitle: const Text('Requires typing a confirmation phrase'), onTap: _wipeAll),
                   const Divider(),
                   ListTile(
@@ -8252,9 +8439,8 @@ jobs:
 
           android {
               compileSdk = 37
-              compileSdkExtension = 2
               defaultConfig {
-                  // Compile against Android API 37, SDK extension level 2 for the GeckoView 161 toolchain.
+                  // Compile against Android API 37.
                   minSdk = 26
               }
               packaging {
@@ -8275,6 +8461,50 @@ jobs:
               implementation("androidx.appcompat:appcompat:1.7.0")
               implementation("androidx.biometric:biometric:1.1.0")
               implementation("androidx.fragment:fragment:1.8.5")
+              testImplementation("junit:junit:4.13.2")
+          }
+          GHOSTLEAF_EOF
+
+          mkdir -p android/app/src/test/java/com/ghostleaf/ghostleaf
+          cat > android/app/src/test/java/com/ghostleaf/ghostleaf/NetworkAddressPolicyTest.kt <<'GHOSTLEAF_EOF'
+          package com.ghostleaf.ghostleaf
+
+          import org.junit.Assert.assertFalse
+          import org.junit.Assert.assertTrue
+          import org.junit.Test
+
+          class NetworkAddressPolicyTest {
+              @Test fun blocksPrivateAndLoopbackIpv4() {
+                  listOf("127.0.0.1", "10.1.2.3", "192.168.1.1", "172.16.0.1", "169.254.1.2",
+                      "100.64.0.1", "0.0.0.0", "224.0.0.1").forEach {
+                      assertTrue("$it must be blocked", GhostleafNetworkPolicy.isPrivateHost(it))
+                  }
+              }
+
+              @Test fun blocksLegacyIpv4Representations() {
+                  listOf("127.1", "2130706433", "0x7f000001", "0177.0.0.1").forEach {
+                      assertTrue("$it must be blocked", GhostleafNetworkPolicy.isPrivateHost(it))
+                  }
+              }
+
+              @Test fun blocksLocalNamesAndPrivateIpv6() {
+                  listOf("localhost", "printer.local", "router.lan", "::1", "fc00::1", "fe80::1").forEach {
+                      assertTrue("$it must be blocked", GhostleafNetworkPolicy.isPrivateHost(it))
+                  }
+              }
+
+              @Test fun permitsOrdinaryPublicHostsAndAddresses() {
+                  listOf("example.com", "8.8.8.8", "1.1.1.1", "2606:4700:4700::1111").forEach {
+                      assertFalse("$it should be allowed by the private-host check", GhostleafNetworkPolicy.isPrivateHost(it))
+                  }
+              }
+
+              @Test fun detectsHighConfidenceBrandLookalikes() {
+                  assertTrue(GhostleafNetworkPolicy.phishingReasons("paypa1-login.xyz").isNotEmpty())
+                  assertTrue(GhostleafNetworkPolicy.phishingReasons("amazon.zip").isNotEmpty())
+                  assertTrue(GhostleafNetworkPolicy.phishingReasons("xn--pypal-4ve.com").isNotEmpty())
+                  assertTrue(GhostleafNetworkPolicy.phishingReasons("example.com").isEmpty())
+              }
           }
           GHOSTLEAF_EOF
 
@@ -8317,6 +8547,9 @@ jobs:
         run: flutter analyze --no-fatal-infos
       - name: Run Dart tests
         run: flutter test
+      - name: Run native Kotlin security-policy tests
+        working-directory: android
+        run: ./gradlew testDebugUnitTest --no-daemon
 
       - name: Resolve version
         id: ver
