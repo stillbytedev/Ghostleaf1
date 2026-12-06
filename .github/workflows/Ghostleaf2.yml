@@ -1,30 +1,4 @@
 name: GhostLeaf (single-file build)
-
-# GhostLeaf 2.1: GeckoView 161, isolated identities, hardened navigation, storage-aware downloads.
-# Android 13 UI refresh: top omnibox, tab strip + Home/Bookmark/Search/Tabs/More bottom navigation,
-# tab long-press actions, explicit Exit, Back-to-home/exit behaviour, and configurable session restore.
-# Banking-only mode uses exact official domains linked by RBI's Bank Links directory (not broad wildcard domains).
-# Everything lives in this one file: it writes the app source and builds DEBUG-SIGNED test APKs.
-# Production signing and publishing are intentionally paused. Debug signing is temporary and not for production.
-# APKs from separate workflow runs will not be update-compatible because each runner has a different debug key.
-# Put it at .github/workflows/build.yml in an otherwise empty repo.
-#
-# Security scope: this build includes Gecko Fission, per-identity Gecko storage contexts, local
-# WebRequest host blocking, heuristic phishing checks, Domain Lock, and optional banking-only mode.
-# It does NOT claim adblock-rust/uBlock-level filtering, AI-model phishing detection, passkeys-only
-# enforcement, a remote-isolation service, or an in-app updater. Those require additional audited
-# native modules/services; this workflow deliberately does not add fake switches for them.
-# Known security limitations that remain after this source audit:
-# - DNS pinning is implemented for Fast Download, but GeckoView browser navigation still lacks
-#   a TOCTOU-safe resolved-IP enforcement layer against DNS rebinding to private networks.
-# - Gecko identity cookie/localStorage/IndexedDB/service-worker separation still requires real
-#   two-identity runtime testing on Android; native context ownership checks are not that test.
-# - Keystore master keys are not yet user-authentication-bound. Identity locks close sessions and
-#   evict cached data keys, but this is not hardware-enforced per-operation cryptographic locking.
-# - Gecko profile data is protected by Android's app sandbox/device encryption, not by a separate
-#   app-managed encryption key per identity. Domain Lock uses a curated suffix list, not full PSL.
-# - Root/tamper checks are best-effort; production signing and update integrity remain paused.
-
 on:
   schedule:
     - cron: '30 3 * * 1'
