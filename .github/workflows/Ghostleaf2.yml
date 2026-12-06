@@ -64,7 +64,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with: { persist-credentials: false }
       - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
-        with: { distribution: temurin, java-version: '17' }
+        with: { distribution: temurin, java-version: '21' }
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
         with: { flutter-version: '${{ env.FLUTTER_VERSION }}', channel: stable, cache: true }
 
@@ -325,6 +325,7 @@ jobs:
           import io.flutter.plugin.platform.PlatformView
           import io.flutter.plugin.platform.PlatformViewFactory
           import org.mozilla.geckoview.GeckoSession
+          import org.mozilla.geckoview.WebResponse
           import org.mozilla.geckoview.GeckoView
           import java.io.File
           import java.security.SecureRandom
@@ -335,7 +336,7 @@ jobs:
            * cookies and nothing else ever sees them. The file lands in app cache and is then sealed into the vault by Dart.
            */
           class GeckoDownloads(private val ctx: Context) {
-              private class Offer(val identityId: String, val response: GeckoSession.WebResponse, val created: Long)
+              private class Offer(val identityId: String, val response: WebResponse, val created: Long)
 
               private val offers = ConcurrentHashMap<String, Offer>()
               private val cancelled = ConcurrentHashMap.newKeySet<String>()
@@ -344,7 +345,7 @@ jobs:
               private fun header(h: Map<String, String>?, name: String): String? =
                   h?.entries?.firstOrNull { it.key.equals(name, true) }?.value
 
-              private fun fileName(r: GeckoSession.WebResponse): String {
+              private fun fileName(r: WebResponse): String {
                   val cd = header(r.headers, "content-disposition") ?: ""
                   val star = Regex("filename\\*\\s*=\\s*[^']*''([^;]+)", RegexOption.IGNORE_CASE).find(cd)?.groupValues?.get(1)
                   val plain = Regex("filename\\s*=\\s*\"?([^\";]+)\"?", RegexOption.IGNORE_CASE).find(cd)?.groupValues?.get(1)
@@ -354,7 +355,7 @@ jobs:
                   return if (n.isEmpty()) "download" else n.take(120)
               }
 
-              fun offer(identityId: String, tabId: String, r: GeckoSession.WebResponse) {
+              fun offer(identityId: String, tabId: String, r: WebResponse) {
                   val b = ByteArray(12)
                   rnd.nextBytes(b)
                   val token = b.joinToString("") { "%02x".format(it) }
@@ -2337,6 +2338,7 @@ jobs:
           import org.mozilla.geckoview.GeckoSession
           import org.mozilla.geckoview.GeckoSessionSettings
           import org.mozilla.geckoview.WebExtension
+          import org.mozilla.geckoview.WebResponse
           import java.util.UUID
 
           /** One browser tab. [session] is null while the tab is suspended (lazy sessions keep memory low). */
@@ -2396,7 +2398,7 @@ jobs:
                       },
                       { error ->
                           EventHub.emit("securityDegraded", mapOf(
-                              "message" to "Built-in tracker filter failed to install. Gecko Enhanced Tracking Protection remains active. Details: ${error.message ?: error.javaClass.simpleName}"
+                              "message" to "Built-in tracker filter failed to install. Gecko Enhanced Tracking Protection remains active. Details: ${error?.message ?: error?.javaClass?.simpleName ?: "unknown error"}"
                           ))
                       }
                   )
@@ -2691,7 +2693,7 @@ jobs:
                           }
                       }
 
-                      override fun onExternalResponse(session: GeckoSession, response: GeckoSession.WebResponse) {
+                      override fun onExternalResponse(session: GeckoSession, response: WebResponse) {
                           downloads.offer(tab.identityId, tab.id, response)
                       }
 
